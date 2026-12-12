@@ -51,7 +51,7 @@ func TestBroadNewRuleSwallowingOtherRulesIsReported(t *testing.T) {
 	h.press(1, "B")
 	h.press(1, "域名 / 分类")
 	h.send(1, "domain:test")
-	h.press(1, "最前（第 1 位）")
+	h.press(1, "第 1 位新建")
 	h.contains(1, "已暂存")
 	h.apply(1)
 

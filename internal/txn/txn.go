@@ -59,7 +59,7 @@ func (m *Manager) View() (*View, error) {
 	var version string
 	if err == nil {
 		raw = st.Draft
-		version = "draft:" + st.Revision + ":" + digest(raw)
+		version = draftVersion(st)
 	} else if errors.Is(err, state.ErrNoStaging) {
 		live, err := m.panel.GetXraySetting()
 		if err != nil {
@@ -106,18 +106,29 @@ func (m *Manager) ViewAt(version string) (*View, error) {
 	return view, nil
 }
 
-func (m *Manager) EditAt(version, module, summary string, mutate func(map[string]any) error) error {
-	_, err := m.EditAndDescribeAt(version, module, func(tpl map[string]any) (string, error) {
+// EditResult binds follow-up buttons to this exact write even if another
+// chat edits or discards the draft before the first reply is sent.
+type EditResult struct {
+	Summary string
+	Version string
+	Pending int
+}
+
+func draftVersion(st *state.Staging) string {
+	return "draft:" + st.Revision + ":" + digest(st.Draft)
+}
+
+func (m *Manager) EditAt(version, module, summary string, mutate func(map[string]any) error) (*EditResult, error) {
+	return m.EditAndDescribeAt(version, module, func(tpl map[string]any) (string, error) {
 		return summary, mutate(tpl)
 	})
-	return err
 }
 
 // EditAndDescribeAt derives the entry and its summary together from the
 // version-checked template, e.g. when only some requested values are new.
-func (m *Manager) EditAndDescribeAt(version, module string, mutate func(map[string]any) (string, error)) (string, error) {
+func (m *Manager) EditAndDescribeAt(version, module string, mutate func(map[string]any) (string, error)) (*EditResult, error) {
 	if version == "" {
-		return "", ErrStale
+		return nil, ErrStale
 	}
 	return m.edit(version, module, nil, mutate)
 }
@@ -136,42 +147,42 @@ func (m *Manager) EditWithChecks(module, summary string, checks []state.Check, m
 	return err
 }
 
-func (m *Manager) edit(version, module string, checks []state.Check, mutate func(map[string]any) (string, error)) (string, error) {
+func (m *Manager) edit(version, module string, checks []state.Check, mutate func(map[string]any) (string, error)) (*EditResult, error) {
 	if !m.mu.TryLock() {
-		return "", ErrBusy
+		return nil, ErrBusy
 	}
 	defer m.mu.Unlock()
 	st, err := m.store.LoadStaging()
 	if errors.Is(err, state.ErrNoStaging) {
 		live, liveErr := m.panel.GetXraySetting()
 		if liveErr != nil {
-			return "", liveErr
+			return nil, liveErr
 		}
 		if version != "" && version != fmt.Sprintf("live:%d:%s", m.epoch.Load(), digest(live.Template)) {
-			return "", ErrStale
+			return nil, ErrStale
 		}
 		st = &state.Staging{Base: live.Template, Draft: live.Template}
 	} else if err != nil {
-		return "", err
-	} else if version != "" && version != "draft:"+st.Revision+":"+digest(st.Draft) {
-		return "", ErrStale
+		return nil, err
+	} else if version != "" && version != draftVersion(st) {
+		return nil, ErrStale
 	}
 
 	var tpl map[string]any
 	if err := json.Unmarshal(st.Draft, &tpl); err != nil {
-		return "", fmt.Errorf("配置模板不是合法 JSON 对象: %w", err)
+		return nil, fmt.Errorf("配置模板不是合法 JSON 对象: %w", err)
 	}
 	summary, err := mutate(tpl)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	draft, err := json.MarshalIndent(tpl, "", "  ")
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	origins, err := xraycfg.TrackRuleOrigins(st.Base, st.Draft, draft, st.RuleOrigins)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	st.RuleOrigins = origins
 	st.Draft = draft
@@ -179,10 +190,14 @@ func (m *Manager) edit(version, module string, checks []state.Check, mutate func
 	st.Entries = append(st.Entries, state.StagedEntry{
 		At: time.Now(), Module: module, Summary: summary, Checks: checks,
 	})
-	if err := m.store.SaveStaging(st); err != nil {
-		return "", err
+	changes, err := xraycfg.Changes(st.Base, st.Draft, st.RuleOrigins)
+	if err != nil {
+		return nil, err
 	}
-	return summary, nil
+	if err := m.store.SaveStaging(st); err != nil {
+		return nil, err
+	}
+	return &EditResult{Summary: summary, Version: draftVersion(st), Pending: len(changes)}, nil
 }
 
 // Inspect parses the live template without staging anything, for read-only views.

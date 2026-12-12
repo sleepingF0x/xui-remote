@@ -90,7 +90,7 @@ func (m *Module) manageCallback(c *bot.Context, action string, args []string) (b
 		return true, m.expiryMenu(c, email)
 	case "expask":
 		c.AwaitWith("expdays", email)
-		return true, c.Replace(fmt.Sprintf("<b>%s 的有效期</b>\n\n发送从今天起算的天数，例如 <code>45</code>：", bot.Escape(email)), cancelToClient(c, email))
+		return true, c.Replace(fmt.Sprintf("<b>%s 的有效期</b>\n\n发送天数，如 <code>45</code>。0 表示不限期。\n<b>从今天重算，立即覆盖原到期日。</b>", bot.Escape(email)), cancelToClient(c, email))
 	case "expset":
 		return true, m.setExpiry(c, email, n)
 	case "quota":
@@ -443,11 +443,11 @@ func (m *Module) expiryMenu(c *bot.Context, email string) error {
 	for _, days := range expiryPresets {
 		row = append(row, bot.Button(fmt.Sprintf("+%d 天", days), c.StashedData("expset", strconv.Itoa(days), ref)))
 	}
-	return c.Replace(fmt.Sprintf("<b>%s 的有效期</b>\n\n当前：%s\n\n续期从%s算起。", bot.Escape(email), expiryText(d.Int("expiryTime")), from), bot.Keyboard(
+	return c.Replace(fmt.Sprintf("<b>%s 的有效期</b>\n\n当前：%s\n\n续期从%s算起。\n从今天重设可能缩短有效期，立即生效。", bot.Escape(email), expiryText(d.Int("expiryTime")), from), bot.Keyboard(
 		row,
 		bot.InlineRow(
 			bot.Button("不限期", c.StashedData("expset", "0", ref)),
-			bot.Button("从今天起…天", c.CallbackData("expask", ref)),
+			bot.Button("从今天重设", c.CallbackData("expask", ref)),
 		),
 		bot.InlineRow(bot.BackTo(c, "返回客户端", "view", ref)),
 	))

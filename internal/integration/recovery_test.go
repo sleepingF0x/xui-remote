@@ -104,7 +104,7 @@ func TestLongApplyLeavesOneSummaryAndNoProgress(t *testing.T) {
 		domains = append(domains, fmt.Sprintf("n%03d.example.test", i))
 	}
 	h.send(1, strings.Join(domains, " "))
-	h.press(1, "末尾")
+	h.press(1, "末尾新建（推荐）")
 	h.send(1, "/apply")
 	start := len(h.screens)
 	h.press(1, "✅ 确认提交")
@@ -159,7 +159,7 @@ func TestLateResetToastDoesNotRedirectTheDetailEdit(t *testing.T) {
 	f := newFakeClients()
 	h := newHarness(t, initial, f.serve)
 	h.openClient(1, "alice")
-	h.press(1, "🔄 清零流量")
+	h.press(1, "清零流量")
 	confirm := h.last(1)
 	h.refuseAnswers.Store(true)
 	h.press(1, "确认清零")
@@ -226,7 +226,7 @@ func TestWrongUnitsKeepTheQuestionAndNeverWrite(t *testing.T) {
 		return f.serve(w, r)
 	})
 	h.openClient(1, "alice")
-	h.press(1, "📦 流量额度")
+	h.press(1, "流量额度")
 	h.press(1, "自定义…")
 	for _, bad := range []string{"30天", "0天", "30d", "30天GB", "30GGB"} {
 		h.send(1, bad)
@@ -235,7 +235,7 @@ func TestWrongUnitsKeepTheQuestionAndNeverWrite(t *testing.T) {
 	h.send(1, "12 gb")
 	h.contains(1, "流量额度已改为")
 	h.press(1, "⏳ 有效期")
-	h.press(1, "从今天起…天")
+	h.press(1, "从今天重设")
 	h.send(1, "300G")
 	h.contains(1, "天数")
 	h.send(1, "31 天")
@@ -249,12 +249,12 @@ func TestShareMessagesSurviveReturnAndExpiry(t *testing.T) {
 	h := newHarness(t, initial, crawlPanel(newFakeClients()))
 	h.send(1, "/client ali")
 	h.press(1, "alice")
-	h.press(1, "🔗 订阅链接")
+	h.press(1, "订阅链接")
 	link := h.last(1)
-	h.press(1, "📱 二维码")
+	h.press(1, "二维码")
 	qr := h.last(1)
 	h.press(1, "← 返回客户端")
-	h.press(1, "单条链接")
+	h.press(1, "分享链接")
 	single := h.last(1)
 	h.press(1, "← 返回客户端")
 	h.press(1, "← 返回列表")
@@ -262,7 +262,7 @@ func TestShareMessagesSurviveReturnAndExpiry(t *testing.T) {
 	for range 550 {
 		h.open(1).Stash("evict")
 	}
-	h.tap(1, link.MessageID, button(link, "📱 二维码"))
+	h.tap(1, link.MessageID, button(link, "二维码"))
 	h.contains(1, "失效")
 	for _, s := range []screen{link, qr, single} {
 		if button(s, "← 返回客户端") == "" || h.message(1, s.MessageID).Text != s.Text {

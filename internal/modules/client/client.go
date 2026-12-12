@@ -149,17 +149,25 @@ func slimTraffic(it panel.ClientSlim) string {
 }
 
 func slimExpiry(it panel.ClientSlim) string {
-	if it.ExpiryTime == 0 {
-		return "不过期"
-	}
-	if it.ExpiryTime < 0 {
+	if it.ExpiryTime <= 0 {
 		return expiryText(it.ExpiryTime)
 	}
-	left := time.Until(time.UnixMilli(it.ExpiryTime))
-	if left <= 0 {
+	return remaining(time.Until(time.UnixMilli(it.ExpiryTime)))
+}
+
+func remaining(left time.Duration) string {
+	switch {
+	case left <= 0:
 		return "已过期"
+	case left < time.Minute:
+		return "不足 1 分钟"
+	case left < time.Hour:
+		return fmt.Sprintf("剩 %d 分钟", int(left.Minutes()))
+	case left < 24*time.Hour:
+		return fmt.Sprintf("约剩 %d 小时", int(left.Round(time.Hour).Hours()))
+	default:
+		return fmt.Sprintf("剩 %d 天", int(left.Hours()/24))
 	}
-	return fmt.Sprintf("剩 %d 天", int(left.Hours()/24))
 }
 
 func truncate(s string, max int) string {
@@ -338,18 +346,20 @@ func (m *Module) render(c *bot.Context, email string, t *panel.ClientTraffic, no
 	}
 	kb := bot.Keyboard(
 		bot.InlineRow(
-			bot.Button("🔗 订阅链接", c.CallbackData("sub", token)),
-			bot.Button("📱 二维码", c.CallbackData("qr", token)),
-			bot.Button("单条链接", c.CallbackData("links", token)),
+			bot.Button("订阅链接", c.CallbackData("sub", token)),
+			bot.Button("二维码", c.CallbackData("qr", token)),
 		),
 		bot.InlineRow(
+			bot.Button("分享链接", c.CallbackData("links", token)),
 			bot.Button("⏳ 有效期", c.CallbackData("exp", token)),
-			bot.Button("📦 流量额度", c.CallbackData("quota", token)),
 		),
 		bot.InlineRow(
-			bot.Button("🔄 清零流量", c.CallbackData("reset", token)),
+			bot.Button("流量额度", c.CallbackData("quota", token)),
+			bot.Button("清零流量", c.CallbackData("reset", token)),
+		),
+		bot.InlineRow(
 			bot.Button(toggle, c.StashedData("toggle", token)),
-			bot.Button("🗑 删除", c.CallbackData("del", token)),
+			bot.Button("删除客户端", c.CallbackData("del", token)),
 		),
 		bot.InlineRow(
 			bot.Button("🔄 刷新", c.CallbackData("view", token)),
@@ -386,7 +396,7 @@ func (m *Module) shareLinks(c *bot.Context, email string) error {
 		return c.Toast("这个客户端没有可用的分享链接")
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("<b>单条链接 — %s</b>\n\n", bot.Escape(email)))
+	sb.WriteString(fmt.Sprintf("<b>分享链接 — %s</b>\n\n", bot.Escape(email)))
 	for _, l := range links {
 		sb.WriteString(bot.Code(l) + "\n\n")
 	}
@@ -398,10 +408,10 @@ func (m *Module) shareLinks(c *bot.Context, email string) error {
 func shareKeyboard(c *bot.Context, email, showing string) *telego.InlineKeyboardMarkup {
 	var row []telego.InlineKeyboardButton
 	if showing != "sub" {
-		row = append(row, bot.Button("🔗 订阅链接", c.StashedData("sub", inlineRef(email))))
+		row = append(row, bot.Button("订阅链接", c.StashedData("sub", inlineRef(email))))
 	}
 	if showing != "qr" {
-		row = append(row, bot.Button("📱 二维码", c.StashedData("qr", inlineRef(email))))
+		row = append(row, bot.Button("二维码", c.StashedData("qr", inlineRef(email))))
 	}
 	return bot.Keyboard(row, bot.InlineRow(bot.Button("← 返回客户端", c.StashedData("reopen", inlineRef(email)))))
 }
@@ -496,18 +506,14 @@ func trafficText(t *panel.ClientTraffic) string {
 
 func expiryText(millis int64) string {
 	if millis == 0 {
-		return "永不过期"
+		return "不限期"
 	}
 	// The panel stores "expires N days after first use" as -N days in ms.
 	if millis < 0 {
 		return fmt.Sprintf("首次使用后 %d 天", -millis/(24*int64(time.Hour/time.Millisecond)))
 	}
 	t := time.UnixMilli(millis)
-	left := time.Until(t)
-	if left <= 0 {
-		return t.Format("2006-01-02") + "（已过期）"
-	}
-	return fmt.Sprintf("%s（剩 %d 天）", t.Format("2006-01-02"), int(left.Hours()/24))
+	return t.Format("2006-01-02 15:04 UTC-07:00") + "（" + remaining(time.Until(t)) + "）"
 }
 
 func humanMillis(millis int64) string {

@@ -425,7 +425,7 @@ type callbackRef struct {
 // Expired answers a button whose context is gone: the config changed under it,
 // or the bot restarted and forgot what the button referred to.
 func (c *Context) Expired() error {
-	return c.Replace("这个按钮已失效：配置刚刚变过，或机器人重启过。点「刷新」重新打开。", Keyboard(InlineRow(
+	return c.Replace("按钮已失效，点「刷新」重新打开。", Keyboard(InlineRow(
 		Button("🔄 刷新", CallbackData("core", "open", c.Module)), Home())))
 }
 func (c *Context) ReturnButton(label, fallback string) telego.InlineKeyboardButton {

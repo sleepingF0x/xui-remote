@@ -78,7 +78,7 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 		return m.raw(c, rules, atoi(args, 0))
 	case "filter":
 		c.Await("filter")
-		return c.Replace("<b>🔍 筛选规则</b>\n\n发送出站名或域名片段，例如 <code>proxy</code> 或 <code>google</code>。",
+		return c.Replace("<b>🔍 筛选规则</b>\n\n发送出站名、域名或 IP 片段。",
 			bot.Keyboard(bot.InlineRow(c.ReturnButton("取消", "route:list"))))
 	case "view":
 		return m.viewWithNote(c, rules, atoi(args, 0), "")
@@ -87,9 +87,9 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	case "delgo":
 		return m.deleteRule(c, rules, atoi(args, 0))
 	case "vals":
-		return m.values(c, rules, atoi(args, 0))
+		return m.values(c, rules, atoi(args, 0), max(0, atoi(args, 1)))
 	case "valadd":
-		return m.askValueAdd(c, rules, atoi(args, 0))
+		return m.askValueAdd(c, rules, args)
 	case "valdel":
 		return m.deleteValue(c, rules, args)
 	case "chg":
@@ -173,17 +173,17 @@ func (m *Module) render(c *bot.Context, page int, filter string, replace bool) e
 	}
 	floor := xraycfg.SafeFloor(rules)
 	for _, r := range shown[start:end] {
-		sb.WriteString(ruleLine(r, floor, pending[r.Index]))
+		sb.WriteString(ruleLine(r, floor, pending[r.Index], filter))
 	}
 	if n := m.txn.PendingCount(); n > 0 {
 		sb.WriteString(fmt.Sprintf(
-			"\n✏️ <b>%d 项改动未提交</b>：标 ✏️ 的是草稿，到「⚙️ 配置」提交后才生效。\n", n))
+			"\n✏️ <b>%d 项改动未提交</b>\n", n))
 	}
 	if pages > 1 {
 		sb.WriteString(fmt.Sprintf("\n第 %d / %d 页\n", page+1, pages))
 	}
-	if len(shown) > 0 {
-		sb.WriteString("\n<i>点规则查看和修改。🔒 是基础设施规则。</i>")
+	if floor > 0 && len(shown) > 0 {
+		sb.WriteString("\n<i>🔒 顺序已锁定。</i>")
 	}
 
 	token := c.Stash(filter)
@@ -191,27 +191,53 @@ func (m *Module) render(c *bot.Context, page int, filter string, replace bool) e
 	kb := m.listKeyboard(c, page, pages, filter)
 	var items [][]telego.InlineKeyboardButton
 	for _, r := range shown[start:end] {
-		label := fmt.Sprintf("%d. %s → %s", r.Index+1, truncateText(r.Summary(), 34), truncateText(r.Target(), 20))
+		preview, _, _ := strings.Cut(listSummary(r, filter), ", ")
+		preview = strings.TrimPrefix(strings.TrimPrefix(preview, "域名 "), "domain:")
+		label := fmt.Sprintf("%d. %s → %s", r.Index+1, truncateText(preview, 10), truncateText(r.Target(), 5))
 		items = append(items, bot.InlineRow(bot.Button(label, c.CallbackData("view", strconv.Itoa(r.Index)))))
 	}
 	kb.InlineKeyboard = append(items, kb.InlineKeyboard...)
 	return send(c, replace, sb.String(), kb)
 }
 
-func ruleLine(r xraycfg.Rule, floor int, draft bool) string {
+func listSummary(r xraycfg.Rule, filter string) string {
+	if filter != "" {
+		if match := r.MatchingValue(strings.ToLower(filter)); match != "" {
+			if r.Disabled() {
+				return "（已停用）" + match
+			}
+			return match
+		}
+	}
+	return r.Summary()
+}
+
+func scopeNote(r xraycfg.Rule) string {
+	switch r.CatchAllScope() {
+	case "UDP":
+		return "匹配剩余 UDP 流量，不影响 TCP。"
+	case "TCP":
+		return "匹配剩余 TCP 流量，不影响 UDP。"
+	case "全部":
+		return "匹配全部剩余流量，后续规则不会生效。"
+	}
+	return ""
+}
+
+func ruleLine(r xraycfg.Rule, floor int, draft bool, filter string) string {
 	marker := "  "
 	switch {
 	case draft:
 		marker = "✏️"
 	case r.Index < floor:
 		marker = "🔒"
-	case r.IsCatchAll():
+	case r.CatchAllScope() != "":
 		marker = "⚠️"
 	}
 	line := fmt.Sprintf("%s <b>%d.</b> %s → <b>%s</b>\n",
-		marker, r.Index+1, bot.Escape(truncateText(r.Summary(), 44)), bot.Escape(r.Target()))
-	if r.IsCatchAll() {
-		line += "      <i>catch-all，之后的规则不会生效</i>\n"
+		marker, r.Index+1, bot.Escape(truncateText(listSummary(r, filter), 60)), bot.Escape(r.Target()))
+	if note := scopeNote(r); note != "" {
+		line += "      <i>" + note + "</i>\n"
 	}
 	return line
 }
@@ -240,8 +266,7 @@ func sameRule(a, b xraycfg.Rule) bool {
 	return reflect.DeepEqual(a.Raw, b.Raw)
 }
 
-// matching filters on the rendered summary and target, which is what the user
-// is looking at — searching the raw JSON would match fields they cannot see.
+// Match every domain and address, including those omitted from the preview.
 func matching(rules []xraycfg.Rule, filter string) []xraycfg.Rule {
 	if filter == "" {
 		return rules
@@ -249,7 +274,7 @@ func matching(rules []xraycfg.Rule, filter string) []xraycfg.Rule {
 	needle := strings.ToLower(filter)
 	var out []xraycfg.Rule
 	for _, r := range rules {
-		if strings.Contains(strings.ToLower(r.Summary()+" "+r.Target()), needle) {
+		if strings.Contains(strings.ToLower(r.Summary()+" "+r.Target()), needle) || r.MatchingValue(needle) != "" {
 			out = append(out, r)
 		}
 	}
@@ -280,7 +305,7 @@ func (m *Module) listKeyboard(c *bot.Context, page, pages int, filter string) *t
 		bot.Button(filterLabel, c.CallbackData(filterAction)),
 	})
 	if n := m.txn.PendingCount(); n > 0 {
-		rows = append(rows, bot.InlineRow(bot.Button(fmt.Sprintf("⚙️ 提交改动（%d 项）", n), "config:diff")))
+		rows = append(rows, bot.InlineRow(bot.Button(fmt.Sprintf("查看改动（%d 项）", n), "config:diff")))
 	}
 	return bot.Keyboard(append(rows, bot.InlineRow(bot.Home()))...)
 }
@@ -309,13 +334,22 @@ func (m *Module) viewWithNote(c *bot.Context, rules []xraycfg.Rule, idx int, not
 	} else if m.txn.PendingCount() == 0 {
 		sb.WriteString("  <i>线上配置</i>")
 	}
-	sb.WriteString(fmt.Sprintf("\n\n<b>出站</b>：%s\n<b>匹配条件</b>\n%s", bot.Escape(r.Target()), ruleConditions(r)))
-	if r.IsCatchAll() {
-		sb.WriteString("\n⚠️ 匹配所有流量，排在它后面的规则不会生效。")
+	if r.Disabled() {
+		sb.WriteString(" · 已停用")
+	}
+	sb.WriteString(fmt.Sprintf("\n<b>出站</b>：%s\n", bot.Escape(r.Target())))
+	for _, meta := range []struct{ key, label string }{{"ruleTag", "标识"}, {"comment", "备注"}} {
+		if v, _ := r.Raw[meta.key].(string); v != "" {
+			sb.WriteString(meta.label + "：" + bot.Escape(truncateText(v, 70)) + "\n")
+		}
+	}
+	sb.WriteString("<b>匹配条件</b>\n" + ruleConditions(r, ""))
+	if note := scopeNote(r); note != "" {
+		sb.WriteString("\n⚠️ " + note)
 	}
 	infra := idx < floor
 	if infra {
-		sb.WriteString("\n🔒 <i>基础设施规则（api 路由、私有地址封锁等），位置不能动。</i>")
+		sb.WriteString("\n🔒 <i>顺序已锁定，仍可编辑。</i>")
 	}
 
 	i := strconv.Itoa(idx)
@@ -327,14 +361,18 @@ func (m *Module) viewWithNote(c *bot.Context, rules []xraycfg.Rule, idx int, not
 			bot.Button("移到…", c.CallbackData("moveto", i)),
 		))
 	}
-	edit := []telego.InlineKeyboardButton{bot.Button("改出站", c.CallbackData("chg", i))}
+	edit := []telego.InlineKeyboardButton{bot.Button("更换出站", c.CallbackData("chg", i))}
 	if field, _ := r.MatchValues(); field != "" {
-		edit = append(edit, bot.Button("改匹配值", c.CallbackData("vals", i)))
+		label := "管理域名"
+		if field == "ip" {
+			label = "管理 IP"
+		}
+		edit = append(edit, bot.Button(label, c.CallbackData("vals", i)))
 	}
 	rows = append(rows, edit,
-		bot.InlineRow(bot.Button("原始 JSON", c.CallbackData("json", i)), bot.Button("🗑 删除", c.CallbackData("del", i))))
+		bot.InlineRow(bot.Button("原始 JSON", c.CallbackData("json", i)), bot.Button("删除整条", c.CallbackData("del", i))))
 	if m.txn.PendingCount() > 0 {
-		rows = append(rows, bot.InlineRow(bot.Button("⚙️ 去提交", "config:diff")))
+		rows = append(rows, bot.InlineRow(bot.Button("查看改动", "config:diff")))
 	}
 	rows = append(rows, bot.InlineRow(c.ReturnButton("← 返回列表", "route:list")))
 	return c.Replace(sb.String(), bot.Keyboard(rows...))
@@ -346,7 +384,7 @@ func (m *Module) confirmDelete(c *bot.Context, rules []xraycfg.Rule, idx int) er
 	}
 	r := rules[idx]
 	return c.Replace(
-		fmt.Sprintf("删除规则 %d？\n\n%s → <b>%s</b>\n\n<i>删除先进暂存区，提交前都可以丢弃。</i>", idx+1, bot.Escape(r.Summary()), bot.Escape(r.Target())),
+		fmt.Sprintf("删除第 %d 条规则？\n\n%s → <b>%s</b>\n\n<i>先暂存，提交后生效。</i>", idx+1, bot.Escape(r.Summary()), bot.Escape(r.Target())),
 		bot.Keyboard(
 			bot.InlineRow(bot.Button("🗑 确认删除", c.CallbackData("delgo", strconv.Itoa(idx)))),
 			bot.InlineRow(bot.Button("取消", c.CallbackData("view", strconv.Itoa(idx)))),
@@ -359,7 +397,7 @@ func (m *Module) deleteRule(c *bot.Context, current []xraycfg.Rule, idx int) err
 	}
 	summary := fmt.Sprintf("删除规则 %d (%s → %s)", idx+1, current[idx].Summary(), current[idx].Target())
 
-	err := m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
+	edit, err := m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
 		rules, err := xraycfg.Rules(tpl)
 		if err != nil {
 			return err
@@ -374,7 +412,7 @@ func (m *Module) deleteRule(c *bot.Context, current []xraycfg.Rule, idx int) err
 	if err != nil {
 		return err
 	}
-	return m.staged(c, summary)
+	return m.staged(c, edit, -1)
 }
 
 // move stages a reorder and stays on the moved rule, so pressing ↑ a few times
@@ -388,16 +426,16 @@ func (m *Module) move(c *bot.Context, current []xraycfg.Rule, from, to int) erro
 	floor := xraycfg.SafeFloor(current)
 	switch {
 	case from < floor:
-		return c.Toast("🔒 基础设施规则的位置不能动")
+		return c.Toast("🔒 顺序已锁定")
 	case to < floor && floor > 0:
-		return c.Toast(fmt.Sprintf("已经到顶了：前 %d 条是基础设施规则，不能排到它们前面", floor))
+		return c.Toast(fmt.Sprintf("前 %d 条的顺序已锁定", floor))
 	case to < 0:
 		return c.Toast("已经是第一条了")
 	case to >= len(current):
 		return c.Toast("已经是最后一条了")
 	}
 	summary := fmt.Sprintf("规则 %d 移到第 %d 位", from+1, to+1)
-	err := m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
+	edit, err := m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
 		rules, err := xraycfg.Rules(tpl)
 		if err != nil {
 			return err
@@ -412,15 +450,17 @@ func (m *Module) move(c *bot.Context, current []xraycfg.Rule, from, to int) erro
 	if err != nil {
 		return err
 	}
-	view, err := m.txn.View()
+	view, err := m.txn.ViewAt(edit.Version)
 	if err != nil {
-		return err
+		return routeError(c, err)
 	}
-	// The draft moved on; the buttons below must carry its new version.
-	c.Revision = view.Version
+	c.Revision = edit.Version
 	rules, err := xraycfg.Rules(view.Template)
 	if err != nil {
 		return err
+	}
+	if edit.Pending == 0 {
+		return m.viewWithNote(c, rules, to, fmt.Sprintf("已移到第 %d 位，恢复原样，无需提交。", to+1))
 	}
 	return m.viewWithNote(c, rules, to, fmt.Sprintf("✅ 已移到第 %d 位（已暂存）", to+1))
 }
@@ -432,20 +472,27 @@ func routeError(c *bot.Context, err error) error {
 	return err
 }
 
-func (m *Module) staged(c *bot.Context, summary string) error {
-	n := m.txn.PendingCount()
-	return c.Replace(fmt.Sprintf("✅ <b>已暂存</b>：%s\n\n<i>暂存区共 %d 项改动，提交后才生效。可以继续改，最后一起提交，只重启一次 Xray。</i>", bot.Escape(summary), n),
-		bot.Keyboard(
-			bot.InlineRow(bot.Button("⚙️ 去提交", "config:diff")),
-			bot.InlineRow(c.ReturnButton("← 继续改规则", "route:list")),
-		))
+func (m *Module) staged(c *bot.Context, edit *txn.EditResult, valuesIdx int) error {
+	c.Revision = edit.Version
+	var actions []telego.InlineKeyboardButton
+	if valuesIdx >= 0 {
+		actions = append(actions, bot.Button("继续编辑", c.CallbackData("vals", strconv.Itoa(valuesIdx))))
+	}
+	text := "已恢复原样，无需提交。"
+	label := "暂存记录"
+	if edit.Pending > 0 {
+		text = "✅ <b>已暂存</b> · 尚未生效\n" + bot.Escape(edit.Summary)
+		label = "查看改动"
+	}
+	actions = append(actions, bot.Button(label, "config:diff"))
+	return c.Replace(text, bot.Keyboard(actions, bot.InlineRow(c.ReturnButton("← 返回列表", "route:list"))))
 }
 
-func ruleConditions(r xraycfg.Rule) string {
+func ruleConditions(r xraycfg.Rule, except string) string {
 	names := map[string]string{"domain": "域名", "ip": "IP", "user": "用户", "inboundTag": "入站", "network": "网络", "port": "目标端口", "sourcePort": "来源端口", "source": "来源 IP", "protocol": "协议"}
 	keys := make([]string, 0, len(r.Raw))
 	for k := range r.Raw {
-		if k != "type" && k != "outboundTag" && k != "balancerTag" {
+		if k != except && k != "type" && k != "ruleTag" && !xraycfg.PanelOnlyKeys[k] && k != "outboundTag" && k != "balancerTag" {
 			keys = append(keys, k)
 		}
 	}
@@ -456,9 +503,21 @@ func ruleConditions(r xraycfg.Rule) string {
 		if label == "" {
 			label = k
 		}
-		sb.WriteString(bot.Escape(label) + "：" + conditionValue(r.Raw[k]) + "\n")
+		v := r.Raw[k]
+		if k == "domain" {
+			if items, ok := v.([]any); ok {
+				nice := append([]any(nil), items...)
+				for i, item := range nice {
+					if val, ok := item.(string); ok {
+						nice[i] = xraycfg.MatcherLabel(val)
+					}
+				}
+				v = nice
+			}
+		}
+		sb.WriteString(bot.Escape(label) + "：" + conditionValue(v) + "\n")
 	}
-	if len(keys) == 0 {
+	if len(keys) == 0 && except == "" {
 		return "全部流量"
 	}
 	return sb.String()
@@ -467,6 +526,9 @@ func ruleConditions(r xraycfg.Rule) string {
 // conditionValue renders a matcher for reading: a list as its items, anything
 // else as compact JSON.
 func conditionValue(v any) string {
+	if text, ok := v.(string); ok {
+		return bot.Code(truncateText(text, 240))
+	}
 	if list, ok := v.([]any); ok {
 		items := make([]string, 0, len(list))
 		for _, item := range list {

@@ -34,7 +34,7 @@ func (m *Module) Title() string { return "⚙️ 配置" }
 func (m *Module) Commands() []bot.Command {
 	return []bot.Command{
 		{Name: "diff", Description: "查看暂存的配置改动", Handler: func(c *bot.Context, _ string) error { return m.diff(c, false) }},
-		{Name: "apply", Description: "提交暂存改动并重启 Xray", Handler: func(c *bot.Context, _ string) error { return m.confirmApply(c, false) }},
+		{Name: "apply", Description: "确认提交暂存改动", Handler: func(c *bot.Context, _ string) error { return m.confirmApply(c, false) }},
 		{Name: "rollback", Description: "回滚到某个配置快照", Handler: func(c *bot.Context, _ string) error { return m.snapshots(c, false) }},
 	}
 }
@@ -177,7 +177,7 @@ func (m *Module) diff(c *bot.Context, replace bool) error {
 			bot.Button("🕓 配置快照", c.CallbackData("snaps")),
 			bot.Home(),
 		))
-		return send(c, replace, "<b>⚙️ 配置</b>\n\n暂存区是空的，没有待提交的改动。\n\n<i>在「🔀 路由」「📡 出站」里做的修改会先放在这里，确认无误后一起提交。</i>", kb)
+		return send(c, replace, "<b>⚙️ 配置</b>\n\n暂无改动。路由和模板出站在这里提交。", kb)
 	}
 	changes, err := xraycfg.Changes(st.Base, st.Draft, st.RuleOrigins)
 	if err != nil {
@@ -186,16 +186,16 @@ func (m *Module) diff(c *bot.Context, replace bool) error {
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("<b>⚙️ 待提交的改动（%d 项）</b>\n\n", len(changes)))
 	if len(changes) == 0 {
-		sb.WriteString("改来改去又回到了原样，没有实际变化，无需提交。可以丢弃暂存记录。")
+		sb.WriteString("没有实际变化，无需提交。可丢弃暂存记录。")
 	} else {
 		sb.WriteString(describeChanges(changes))
-		sb.WriteString("\n<i>改动尚未生效。提交会重启运行中的 Xray，当前连接会断开。</i>")
+		sb.WriteString("<i>尚未生效。提交会重启运行中的 Xray。</i>")
 	}
 
 	kb := bot.Keyboard(
-		bot.InlineRow(bot.Button("✅ 提交并重启", c.CallbackData("apply"))),
+		bot.InlineRow(bot.Button("提交…", c.CallbackData("apply"))),
 		bot.InlineRow(
-			bot.Button("🗑 丢弃", c.CallbackData("discard")),
+			bot.Button("丢弃全部", c.CallbackData("discard")),
 			bot.Button("🕓 配置快照", c.CallbackData("snaps")),
 		),
 		bot.InlineRow(bot.Home()),
@@ -225,15 +225,15 @@ func (m *Module) confirmApply(c *bot.Context, replace bool) error {
 	if len(changes) == 0 {
 		return send(c, replace, txn.ErrNoChanges.Error(), bot.Keyboard(bot.InlineRow(bot.Button("返回暂存区", "config:diff"))))
 	}
-	body := fmt.Sprintf("确认提交 <b>%d</b> 项改动？\n\n<b>运行中的 Xray 会重启，当前连接会断开。</b>", len(changes))
+	body := fmt.Sprintf("提交全部改动（<b>%d 项</b>）？\n<b>运行中的 Xray 会重启，连接会断开。</b>", len(changes))
 	if m.txn.ConfirmWindow() > 0 {
-		body += fmt.Sprintf("\n\n提交后请在 %d 分钟内点「保留改动」。到期未确认且面板配置未再变更时，会自动恢复原配置。",
+		body += fmt.Sprintf("\n\n重启后请在 %d 分钟内点「保留改动」。到期未确认且配置未再变更时，将尝试自动回滚。",
 			int(m.txn.ConfirmWindow().Minutes()))
 	}
-	body += "\n\n<i>如果 Xray 已手动停止，只保存配置，不启动、不验证，也不进入确认期。</i>"
+	body += "\n\n<i>已停止时只保存，下次启动生效。不验证，不进入确认期。</i>"
 	return send(c, replace, body, bot.Keyboard(
 		bot.InlineRow(bot.Button("✅ 确认提交", c.CallbackData("applygo"))),
-		bot.InlineRow(bot.Button("取消", "config:diff")),
+		bot.InlineRow(bot.Button("返回预览", "config:diff")),
 	))
 }
 
@@ -390,9 +390,8 @@ func (m *Module) reportKeyboard(c *bot.Context, snapshotID string, extra ...[]te
 }
 
 func confirmNote(deadline time.Time) string {
-	return fmt.Sprintf("\n\n⏳ <b>请在 %s 前点「保留改动」</b>（约 %d 分钟），否则会自动回滚到提交前的配置。"+
-		"万一这次改动让你连不上，什么都不用做，到时就会恢复。",
-		deadline.Format("15:04"), int(time.Until(deadline).Round(time.Minute).Minutes()))
+	return fmt.Sprintf("\n\n⏳ <b>请在 %s 前点「保留改动」</b>。到期未确认且配置未再变更时，将尝试自动回滚。",
+		deadline.Format("15:04:05 UTC-07:00"))
 }
 
 func (m *Module) reportFailedApply(c *bot.Context, e *txn.ApplyError) error {
@@ -550,7 +549,7 @@ func (m *Module) snapshots(c *bot.Context, replace bool) error {
 		rows = append(rows, bot.InlineRow(bot.Button("回滚到 "+s.ID, c.CallbackData("rb", s.ID))))
 	}
 	rows = append(rows, bot.InlineRow(bot.BackTo(c, "返回配置", "diff")))
-	sb.WriteString("\n<i>回滚是整份写回，会一并撤销该快照之后的所有配置改动。\n入站、客户端、出站订阅不在快照范围内。</i>")
+	sb.WriteString("\n<i>回滚会覆盖当前配置模板。\n入站、客户端、出站订阅不在快照范围内。</i>")
 	return send(c, replace, sb.String(), bot.Keyboard(rows...))
 }
 
@@ -559,7 +558,7 @@ func (m *Module) confirmRollback(c *bot.Context, args []string) error {
 		return c.Expired()
 	}
 	return c.Replace(
-		fmt.Sprintf("确认回滚到快照 <code>%s</code>？\n\n<b>会整份写回配置并重启 Xray</b>，该快照之后的所有配置改动都会被撤销。回滚前的配置也会存一份快照，可以再滚回来。", bot.Escape(args[0])),
+		fmt.Sprintf("确认回滚到快照 <code>%s</code>？\n\n<b>将覆盖当前配置模板</b>，并重启运行中的 Xray。回滚前会保存快照。", bot.Escape(args[0])),
 		bot.Keyboard(
 			bot.InlineRow(bot.Button("⏪ 确认回滚", c.CallbackData("rbgo", args[0]))),
 			bot.InlineRow(bot.Button("取消", c.CallbackData("snaps"))),
@@ -570,7 +569,7 @@ func (m *Module) rollback(c *bot.Context, args []string) error {
 	if len(args) == 0 {
 		return c.Expired()
 	}
-	_ = c.Progress("正在回滚并重启 Xray…")
+	_ = c.Progress("正在回滚…")
 	health, err := m.txn.RollbackAt(c.Revision, args[0])
 	if err != nil {
 		return fmt.Errorf("回滚失败: %w", err)
@@ -579,7 +578,7 @@ func (m *Module) rollback(c *bot.Context, args []string) error {
 		c.Revision = view.Version
 	}
 	return c.Replace(
-		fmt.Sprintf("✅ 已回滚到 <code>%s</code>%s\n\n回滚前的配置也存了快照，可以再滚回去。", bot.Escape(args[0]), healthLine(health)),
+		fmt.Sprintf("✅ 已回滚到 <code>%s</code>%s\n\n回滚前的配置已保存快照。", bot.Escape(args[0]), healthLine(health)),
 		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "配置快照", "snaps"), bot.Home())))
 }
 
@@ -650,6 +649,53 @@ func truncate(s string, max int) string {
 	return string(runes[:max]) + "…"
 }
 
+// Show actual additions and removals in list order. Retain the full diff
+// for non-string entries and edits that only reorder existing values.
+func matcherDiff(field string, before, after any) string {
+	a, ok := before.([]any)
+	if !ok {
+		return ""
+	}
+	b, ok := after.([]any)
+	if !ok {
+		return ""
+	}
+	counts := make(map[string]int)
+	for _, v := range a {
+		s, ok := v.(string)
+		if !ok {
+			return ""
+		}
+		counts[s]++
+	}
+	var sb strings.Builder
+	write := func(action, value string) {
+		if field == "ip" {
+			action += " IP"
+		}
+		fmt.Fprintf(&sb, "%s %s\n", action, bot.Code(xraycfg.MatcherLabel(value)))
+	}
+	for _, v := range b {
+		s, ok := v.(string)
+		if !ok {
+			return ""
+		}
+		if counts[s] > 0 {
+			counts[s]--
+		} else {
+			write("新增", s)
+		}
+	}
+	for _, v := range a {
+		s := v.(string)
+		if counts[s] > 0 {
+			counts[s]--
+			write("移除", s)
+		}
+	}
+	return sb.String()
+}
+
 func describeChanges(changes []xraycfg.Change) string {
 	var sb strings.Builder
 	for _, ch := range changes {
@@ -659,14 +705,18 @@ func describeChanges(changes []xraycfg.Change) string {
 		case ch.After == nil:
 			sb.WriteString(fmt.Sprintf("<b>删除%s · 原第 %d 位</b>\n%s\n", ch.Kind, ch.BeforeIndex+1, bot.Code(xraycfg.RawJSON(ch.Before))))
 		default:
-			label := "修改"
-			if ch.Moved {
-				label = "顺序调整 / 修改"
+			if ch.Moved && ch.BeforeIndex != ch.AfterIndex {
+				fmt.Fprintf(&sb, "<b>移动%s · 第 %d → %d 位</b>\n", ch.Kind, ch.BeforeIndex+1, ch.AfterIndex+1)
+			} else {
+				fmt.Fprintf(&sb, "<b>修改%s · 第 %d 条</b>\n", ch.Kind, ch.AfterIndex+1)
 			}
-			sb.WriteString(fmt.Sprintf("<b>%s%s · 第 %d → %d 位</b>\n", label, ch.Kind, ch.BeforeIndex+1, ch.AfterIndex+1))
 			if ch.Kind == "规则" {
 				r := xraycfg.Rule{Raw: ch.After}
-				sb.WriteString(bot.Escape(r.Summary()+" → "+r.Target()) + "\n")
+				if ch.Moved {
+					sb.WriteString(bot.Escape(r.Summary()+" → "+r.Target()) + "\n")
+				} else if (xraycfg.Rule{Raw: ch.Before}).Target() == r.Target() {
+					sb.WriteString("出站 " + bot.Escape(r.Target()) + "\n")
+				}
 			}
 			keys := map[string]bool{}
 			for k := range ch.Before {
@@ -682,6 +732,20 @@ func describeChanges(changes []xraycfg.Change) string {
 			sort.Strings(names)
 			for _, k := range names {
 				if reflect.DeepEqual(ch.Before[k], ch.After[k]) {
+					continue
+				}
+				if ch.Kind == "规则" && (k == "domain" || k == "ip") {
+					if delta := matcherDiff(k, ch.Before[k], ch.After[k]); delta != "" {
+						sb.WriteString(delta)
+						continue
+					}
+				}
+				if ch.Kind == "规则" && (k == "outboundTag" || k == "balancerTag") && ch.Before[k] != nil && ch.After[k] != nil {
+					name := "出站"
+					if k == "balancerTag" {
+						name = "均衡器"
+					}
+					fmt.Fprintf(&sb, "%s %s → %s\n", name, bot.Escape(fmt.Sprint(ch.Before[k])), bot.Escape(fmt.Sprint(ch.After[k])))
 					continue
 				}
 				before, after := xraycfg.RawJSON(ch.Before[k]), xraycfg.RawJSON(ch.After[k])

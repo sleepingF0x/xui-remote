@@ -49,7 +49,7 @@ func (m *Module) balancers(c *bot.Context) error {
 	}
 	rows = append(rows, bot.InlineRow(bot.Button("← 返回出站", c.CallbackData("menu"))))
 	return c.Replace(
-		"<b>⚖️ 负载均衡</b>\n\n临时把某个均衡器钉到固定出站。<i>只影响运行时，不写进配置，重启后失效。</i>\n\n选一个均衡器：",
+		"<b>⚖️ 负载均衡</b>\n\n临时指定出站，Xray 重启后失效。\n\n选一个均衡器：",
 		bot.Keyboard(rows...))
 }
 
@@ -65,26 +65,19 @@ func (m *Module) balancerTargets(c *bot.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	var rows [][]telego.InlineKeyboardButton
-	var row []telego.InlineKeyboardButton
+	var choices []telego.InlineKeyboardButton
 	for _, ob := range obs {
 		if ob.Tag == "" || probeSkipProtocols[ob.Protocol] {
 			continue
 		}
-		row = append(row, bot.Button(ob.Tag, c.CallbackData("balset", c.Stash(tag+"\x1f"+ob.Tag))))
-		if len(row) == 2 {
-			rows = append(rows, row)
-			row = nil
-		}
+		choices = append(choices, bot.Button(ob.Tag, c.CallbackData("balset", c.Stash(tag+"\x1f"+ob.Tag))))
 	}
-	if len(row) > 0 {
-		rows = append(rows, row)
-	}
+	rows := bot.ChoiceRows(choices)
 	rows = append(rows,
-		bot.InlineRow(bot.Button("清除覆盖（恢复自动选择）", c.CallbackData("balset", c.Stash(tag+"\x1f")))),
+		bot.InlineRow(bot.Button("恢复自动选择", c.CallbackData("balset", c.Stash(tag+"\x1f")))),
 		bot.InlineRow(bot.Button("← 返回", c.CallbackData("bal"))),
 	)
-	return c.Replace(fmt.Sprintf("<b>%s</b> 钉到哪个出站？", bot.Escape(tag)), bot.Keyboard(rows...))
+	return c.Replace(fmt.Sprintf("<b>%s</b> 临时使用哪个出站？", bot.Escape(tag)), bot.Keyboard(rows...))
 }
 
 func (m *Module) setBalancer(c *bot.Context, args []string) error {
@@ -103,6 +96,6 @@ func (m *Module) setBalancer(c *bot.Context, args []string) error {
 	if target == "" {
 		return c.Replace(fmt.Sprintf("✅ <b>%s</b> 已恢复自动选择。", bot.Escape(tag)), back)
 	}
-	return c.Replace(fmt.Sprintf("✅ <b>%s</b> 已钉到 <b>%s</b>。\n\n<i>Xray 重启后失效。</i>",
+	return c.Replace(fmt.Sprintf("✅ <b>%s</b> 已临时指定为 <b>%s</b>。\n\n<i>Xray 重启后失效。</i>",
 		bot.Escape(tag), bot.Escape(target)), back)
 }

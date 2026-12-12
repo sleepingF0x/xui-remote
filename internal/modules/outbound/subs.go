@@ -58,7 +58,7 @@ func (m *Module) Prompt(c *bot.Context, key, text string) error {
 
 func (m *Module) askSubURL(c *bot.Context) error {
 	c.Await("suburl")
-	return c.Replace("<b>📥 添加出站订阅</b>\n\n发送订阅链接（以 https:// 开头）：",
+	return c.Replace("<b>📥 添加出站订阅</b>\n\n发送订阅链接，建议 HTTPS，也支持 HTTP。",
 		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "取消", "subs"))))
 }
 
@@ -99,8 +99,9 @@ func (m *Module) listSubs(c *bot.Context, replace bool) error {
 		sb.WriteString("<i>还没有订阅。</i>\n")
 	}
 	var rows [][]telego.InlineKeyboardButton
-	for _, s := range subs {
-		sb.WriteString(subLine(s) + "\n")
+	for i, s := range subs {
+		n := strconv.Itoa(i + 1)
+		sb.WriteString(n + ". " + subLine(s) + "\n")
 		if s.LastError != "" {
 			sb.WriteString("    ⚠️ " + bot.Escape(truncate(s.LastError, 80)) + "\n")
 		}
@@ -110,13 +111,13 @@ func (m *Module) listSubs(c *bot.Context, replace bool) error {
 			toggle = "启用"
 		}
 		rows = append(rows, []telego.InlineKeyboardButton{
-			bot.Button("🔄 "+truncate(s.Remark, 10), c.CallbackData("subref", id)),
-			bot.Button(toggle, c.CallbackData("subtoggle", id)),
-			bot.Button("删除", c.CallbackData("subdel", id)),
+			bot.Button("刷新 "+n, c.CallbackData("subref", id)),
+			bot.Button(toggle+" "+n, c.CallbackData("subtoggle", id)),
+			bot.Button("删除 "+n, c.CallbackData("subdel", id)),
 		})
 	}
 	if len(subs) > 0 {
-		sb.WriteString("\n<i>🔄 立即刷新节点；刷新、启停、删除后要重启 Xray 才生效。</i>")
+		sb.WriteString("\n<i>订阅改动直接保存，重启 Xray 后生效。</i>")
 	}
 	rows = append(rows,
 		bot.InlineRow(bot.Button("+ 添加订阅", c.CallbackData("subnew"))),
@@ -202,7 +203,7 @@ func subLine(s panel.OutboundSub) string {
 	if s.LastError != "" {
 		state = "⚠️"
 	}
-	return fmt.Sprintf("%s <b>%s</b>  %d 节点 · %s",
+	return fmt.Sprintf("%s <b>%s</b>  %d 节点 · 上次更新 %s",
 		state, bot.Escape(s.Remark), s.OutboundCount, humanAge(s.LastUpdated))
 }
 

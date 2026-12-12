@@ -34,7 +34,7 @@ func (m *Module) Title() string { return "📡 出站" }
 func (m *Module) Commands() []bot.Command {
 	return []bot.Command{
 		{Name: "outbounds", Description: "出站列表与订阅", Handler: func(c *bot.Context, _ string) error { return m.overview(c, false) }},
-		{Name: "health", Description: "测试所有出站连通性", Handler: func(c *bot.Context, _ string) error { return m.health(c) }},
+		{Name: "health", Description: "检查可测试的模板出站", Handler: func(c *bot.Context, _ string) error { return m.health(c) }},
 	}
 }
 
@@ -114,34 +114,27 @@ func (m *Module) overview(c *bot.Context, replace bool) error {
 			sb.WriteString("  " + subLine(s) + "\n")
 		}
 	}
-	sb.WriteString("\n<i>点出站查看详情。订阅节点由面板生成配置时合并进去，不在这个列表里。</i>")
+	sb.WriteString("\n<i>模板不含订阅节点。订阅直接保存，重启 Xray 后生效。</i>")
 
-	var rows [][]telego.InlineKeyboardButton
-	var row []telego.InlineKeyboardButton
+	var choices []telego.InlineKeyboardButton
 	for _, ob := range obs {
 		tag := ob.Tag
 		if tag == "" {
 			tag = "(无 tag)"
 		}
-		row = append(row, bot.Button(fmt.Sprintf("%d. %s", ob.Index+1, truncate(tag, 16)), c.CallbackData("view", strconv.Itoa(ob.Index))))
-		if len(row) == 2 {
-			rows = append(rows, row)
-			row = nil
-		}
+		choices = append(choices, bot.Button(fmt.Sprintf("%d. %s", ob.Index+1, truncate(tag, 16)), c.CallbackData("view", strconv.Itoa(ob.Index))))
 	}
-	if len(row) > 0 {
-		rows = append(rows, row)
-	}
-	actions := []telego.InlineKeyboardButton{bot.Button("🩺 健康检查", c.CallbackData("health"))}
+	rows := bot.ChoiceRows(choices)
+	actions := []telego.InlineKeyboardButton{bot.Button("检查出站", c.CallbackData("health"))}
 	// The override pins a balancer to one outbound; with none defined the
 	// control can only ever report that there is nothing to pin.
 	if len(xraycfg.BalancerTags(tpl)) > 0 {
-		actions = append(actions, bot.Button("⚖️ 负载均衡", c.CallbackData("bal")))
+		actions = append(actions, bot.Button("负载均衡", c.CallbackData("bal")))
 	}
 	rows = append(rows,
 		actions,
 		bot.InlineRow(
-			bot.Button("📥 订阅管理", c.CallbackData("subs")),
+			bot.Button("管理订阅", c.CallbackData("subs")),
 			bot.Home(),
 		),
 	)
@@ -263,7 +256,7 @@ func (m *Module) deleteOutbound(c *bot.Context, idx int) error {
 		return c.Expired()
 	}
 	summary := fmt.Sprintf("删除出站 %s", obs[idx].Tag)
-	err = m.txn.EditAt(c.Revision, "outbound", summary, func(tpl map[string]any) error {
+	edit, err := m.txn.EditAt(c.Revision, "outbound", summary, func(tpl map[string]any) error {
 		raw, ok := tpl["outbounds"].([]any)
 		if !ok || idx >= len(raw) {
 			return fmt.Errorf("出站 %d 不存在", idx+1)
@@ -274,9 +267,10 @@ func (m *Module) deleteOutbound(c *bot.Context, idx int) error {
 	if err != nil {
 		return err
 	}
-	return c.Replace("✅ <b>已暂存</b>："+bot.Escape(summary)+"\n\n<i>提交后才生效。</i>",
+	c.Revision = edit.Version
+	return c.Replace("✅ <b>已暂存</b>："+bot.Escape(edit.Summary)+"\n\n<i>提交后才生效。</i>",
 		bot.Keyboard(
-			bot.InlineRow(bot.Button("⚙️ 去提交", "config:diff")),
+			bot.InlineRow(bot.Button("查看改动", "config:diff")),
 			bot.InlineRow(bot.Button("← 返回出站", c.CallbackData("menu"))),
 		))
 }

@@ -493,8 +493,8 @@ func (b *Bot) menuText() string {
 }
 
 func (b *Bot) welcomeText() string {
-	return "<b>x-ui 远程配置</b>\n\n下方键盘随时可用：点功能进入。\n也可以直接发送域名、IP、客户端邮箱或订阅链接，我会列出能做的事。\n\n" +
-		"<i>路由和出站的改动先进暂存区，到「⚙️ 配置」统一提交；客户端、入站的改动立即生效。</i>"
+	return "<b>x-ui 远程配置</b>\n点菜单，或发域名、IP、邮箱、订阅链接。\n" +
+		"<i>路由和模板出站到「⚙️ 配置」提交。\n客户端和入站修改立即生效。</i>"
 }
 
 func (b *Bot) setPrompt(chatID int64, generation uint64, p pendingPrompt) bool {

@@ -36,7 +36,7 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	case "log":
 		return m.showXrayLog(c)
 	case "restart":
-		return c.Replace("确认重启 Xray？\n\n<b>会断开当前所有连接</b>，客户端一般几秒内自动重连。",
+		return c.Replace("重启 Xray？\n<b>当前连接会断开。</b>",
 			bot.Keyboard(
 				bot.InlineRow(bot.Button("🔁 确认重启", c.CallbackData("restart_go"))),
 				bot.InlineRow(bot.Button("取消", c.CallbackData("refresh"))),
@@ -70,7 +70,7 @@ func (m *Module) render(c *bot.Context, replace bool) error {
 	sb.WriteString(fmt.Sprintf("面板：v%s · 已运行 %s\n", bot.Escape(s.PanelVersion), humanUptime(s.Uptime)))
 	sb.WriteString(fmt.Sprintf("CPU：%.1f%% · 内存：%s / %s\n", s.Cpu, humanBytes(s.Mem.Current), humanBytes(s.Mem.Total)))
 	sb.WriteString(fmt.Sprintf("TCP 连接：%d\n", s.TcpCount))
-	sb.WriteString(fmt.Sprintf("\n<i>更新于 %s</i>\n", time.Now().Format("15:04:05")))
+	sb.WriteString(fmt.Sprintf("\n<i>更新于 %s</i>\n", time.Now().Format("15:04:05 UTC-07:00")))
 	switch {
 	case s.Xray.ErrorMsg == "":
 	case strings.EqualFold(s.Xray.State, "running"):

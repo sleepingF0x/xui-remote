@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/mymmrac/telego"
@@ -101,7 +104,7 @@ func (m *Module) MatchText(input string) []bot.TextOffer {
 	}
 	return []bot.TextOffer{{
 		Label:    "🧪 测试走哪个出站",
-		Callback: bot.CallbackData("rtest", "ask", r.Value),
+		Callback: bot.CallbackData("rtest", "ask", r.Original),
 	}}
 }
 
@@ -158,22 +161,15 @@ func (m *Module) pickUser(c *bot.Context, p probe) error {
 	if err != nil {
 		return fmt.Errorf("读取客户端失败: %w", err)
 	}
-	var rows [][]telego.InlineKeyboardButton
-	var row []telego.InlineKeyboardButton
+	var choices []telego.InlineKeyboardButton
 	for _, it := range page.Items {
 		label := it.Email
 		if it.Email == p.Email {
 			label = "• " + label
 		}
-		row = append(row, bot.Button(label, c.CallbackData("user", c.Stash(p.encode()), c.Stash(it.Email))))
-		if len(row) == 2 {
-			rows = append(rows, row)
-			row = nil
-		}
+		choices = append(choices, bot.Button(label, c.CallbackData("user", c.Stash(p.encode()), c.Stash(it.Email))))
 	}
-	if len(row) > 0 {
-		rows = append(rows, row)
-	}
+	rows := bot.ChoiceRows(choices)
 	rows = append(rows,
 		bot.InlineRow(bot.Button("不指定用户", c.CallbackData("user", c.Stash(p.encode())))),
 		bot.InlineRow(bot.Back(c, "run", c.Stash(p.encode()))),
@@ -185,29 +181,56 @@ func (m *Module) pickUser(c *bot.Context, p probe) error {
 	return c.Replace(text, bot.Keyboard(rows...))
 }
 
-func (m *Module) run(c *bot.Context, p probe, replace bool) error {
-	r := detect.Classify(p.Target)
+// A lookup must preserve the specific destination. Rule creation may expand
+// www.example.com to the parent domain, but a probe must never do so.
+func probeRequest(p probe) (probe, panel.RouteTestRequest, error) {
+	target := strings.TrimSpace(p.Target)
+	var req panel.RouteTestRequest
+	var explicitPort string
+	if strings.Contains(target, "://") {
+		u, err := url.Parse(target)
+		if err != nil || u.Hostname() == "" {
+			return p, req, badTarget{"网址格式有误"}
+		}
+		target, explicitPort = u.Hostname(), u.Port()
+	} else if host, port, err := net.SplitHostPort(target); err == nil {
+		target, explicitPort = host, port
+	}
+	if explicitPort != "" {
+		n, err := strconv.Atoi(explicitPort)
+		if err != nil || n < 1 || n > 65535 {
+			return p, req, badTarget{"端口应为 1 到 65535"}
+		}
+		p.Port = n
+	}
+	r := detect.Classify(target)
 	if r.Kind == detect.KindCIDR {
-		return badTarget{"路由测试需要具体 IP，不能用网段"}
+		return p, req, badTarget{"路由测试需要具体 IP，不能用网段"}
 	}
-	// A bare name such as "localhost" is still a domain to Xray; only what
-	// cannot be one at all is refused.
-	if r.Kind == detect.KindEmail || r.Value == "" || strings.ContainsAny(r.Value, " \t\n/@") {
-		return badTarget{fmt.Sprintf("“%s” 不是域名或 IP", clip(strings.TrimSpace(p.Target), 40))}
-	}
-	p.Target = r.Value
 	if p.Port == 0 {
 		p.Port = defaultPort
 	}
 	if p.Network == "" {
 		p.Network = defaultNetwork
 	}
-
-	req := panel.RouteTestRequest{Port: p.Port, Network: p.Network, Email: p.Email}
+	req = panel.RouteTestRequest{Port: p.Port, Network: p.Network, Email: p.Email}
 	if r.Kind == detect.KindIP {
+		p.Target = r.Value
 		req.IP = p.Target
 	} else {
+		p.Target = strings.ToLower(strings.TrimSuffix(target, "."))
+		if p.Target == "" || strings.ContainsAny(p.Target, " \t\n/@:?#") {
+			return p, req, badTarget{"请发送有效的域名或 IP"}
+		}
 		req.Domain = p.Target
+	}
+	return p, req, nil
+}
+
+func (m *Module) run(c *bot.Context, p probe, replace bool) error {
+	p, req, err := probeRequest(p)
+	if err != nil {
+		return err
 	}
 	res, err := m.panel.RouteTest(req)
 	if err != nil {
@@ -230,13 +253,13 @@ func (m *Module) run(c *bot.Context, p probe, replace bool) error {
 		}
 	}
 	if n := userScopedRules(tpl); p.Email == "" && n > 0 {
-		sb.WriteString(fmt.Sprintf("\n\n<i>有 %d 条规则限定了用户，不指定用户时不会命中。点「指定用户」可以按某个客户端的身份测试。</i>", n))
+		sb.WriteString(fmt.Sprintf("\n\n<i>%d 条规则限定用户，需「指定用户」测试。</i>", n))
 	}
 	// The probe hits the running core, so a staged edit is invisible here while
 	// the rule list already shows it — without saying so the two look broken.
 	if n := m.txn.PendingCount(); n > 0 {
 		sb.WriteString(fmt.Sprintf(
-			"\n\n✏️ 暂存区有 <b>%d</b> 项未提交，本次测试反映的是<b>线上</b>配置，不含那些改动。", n))
+			"\n\n✏️ 测试<b>线上</b>配置，未含 %d 项暂存改动。", n))
 	}
 
 	token := c.Stash(p.encode())
@@ -250,13 +273,13 @@ func (m *Module) run(c *bot.Context, p probe, replace bool) error {
 			bot.Button("🔄 再测一次", c.CallbackData("run", token)),
 		),
 		bot.InlineRow(
-			bot.Button("🔎 测别的地址", c.CallbackData("again")),
+			bot.Button("换个地址", c.CallbackData("again")),
 			bot.Home(),
 		),
 	)
 	if m.txn.PendingCount() > 0 {
 		kb.InlineKeyboard = append(kb.InlineKeyboard,
-			bot.InlineRow(bot.Button("⚙️ 去提交暂存改动", "config:diff")))
+			bot.InlineRow(bot.Button("查看改动", "config:diff")))
 	}
 	if replace {
 		return c.Replace(sb.String(), kb)

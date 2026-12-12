@@ -62,7 +62,7 @@ func TestSlimExpiryReadsAsTimeLeft(t *testing.T) {
 		millis int64
 		want   string
 	}{
-		{"never", 0, "不过期"},
+		{"never", 0, "不限期"},
 		{"past", time.Now().Add(-24 * time.Hour).UnixMilli(), "已过期"},
 		{"future", time.Now().Add(72 * time.Hour).UnixMilli(), "剩 2 天"},
 	}

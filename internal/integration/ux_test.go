@@ -69,7 +69,7 @@ func TestIPSentAsTextBecomesANewIPRule(t *testing.T) {
 	h.send(1, "1.2.3.4")
 	h.press(1, "➕ 加入路由规则")
 	h.press(1, "A")
-	h.pressPrefix(1, "新建在第 4 位")
+	h.pressPrefix(1, "末尾新建")
 	h.contains(1, "已暂存")
 	rules := h.draftRules()
 	if len(rules) != 4 || rules[3]["outboundTag"] != "A" {
@@ -95,15 +95,15 @@ func TestInvalidMatchValuesAreRefusedBeforeStaging(t *testing.T) {
 	// The question stays open: the corrected answer goes straight through.
 	h.send(1, "10.0.0.0/8，192.168.1.1")
 	h.contains(1, "放在哪里")
-	h.press(1, "末尾")
+	h.press(1, "末尾新建（推荐）")
 	rules := h.draftRules()
 	if got, _ := json.Marshal(rules[3]["ip"]); string(got) != `["10.0.0.0/8","192.168.1.1"]` {
 		t.Fatalf("ip = %s", got)
 	}
 
 	h.openRule(1, 1)
-	h.press(1, "改匹配值")
-	h.press(1, "+ 添加值")
+	h.press(1, "管理域名")
+	h.press(1, "添加域名")
 	h.send(1, "1.1.1.1")
 	h.contains(1, "IP 请用 IP 规则")
 }
@@ -170,7 +170,7 @@ func TestDoubleTapRunsTheActionOnce(t *testing.T) {
 		return f.serve(w, r)
 	})
 	h.openClient(1, "alice")
-	h.press(1, "🗑 删除")
+	h.press(1, "删除客户端")
 	confirm := h.last(1)
 	data := button(confirm, "🗑 确认删除")
 	done := make(chan struct{})
@@ -270,7 +270,7 @@ func TestFailedTypedStepReplacesItsPlaceholder(t *testing.T) {
 		return false
 	})
 	h.send(1, "📡 出站")
-	h.press(1, "📥 订阅管理")
+	h.press(1, "管理订阅")
 	h.press(1, "+ 添加订阅")
 	h.send(1, "https://sub.test/list")
 	got := h.last(1)
@@ -332,11 +332,11 @@ func TestMovedIPRuleCanMoveBackAndAcceptAMerge(t *testing.T) {
 func TestInvalidMatchersNeverReachTheDraft(t *testing.T) {
 	h := newHarness(t, initial, nil)
 	h.openRule(1, 1)
-	h.press(1, "改匹配值")
-	h.press(1, "+ 添加值")
+	h.press(1, "管理域名")
+	h.press(1, "添加域名")
 	for _, bad := range []string{"regexp:(", "ext::", "ext:list.dat:", "ext::group"} {
 		h.send(1, "new.test "+bad)
-		h.contains(1, "这些值用不了")
+		h.contains(1, "本次未添加")
 		if _, err := h.manager.Pending(); err == nil {
 			t.Fatalf("invalid batch staged for %s", bad)
 		}

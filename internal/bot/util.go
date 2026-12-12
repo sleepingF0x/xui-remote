@@ -2,6 +2,7 @@ package bot
 
 import (
 	"html"
+	"unicode/utf8"
 
 	"github.com/mymmrac/telego"
 )
@@ -34,4 +35,18 @@ func BackTo(c *Context, label, action string, args ...string) telego.InlineKeybo
 // Home returns to the main menu; module top-level screens use it.
 func Home() telego.InlineKeyboardButton {
 	return Button("← 主菜单", "core:menu")
+}
+
+// ChoiceRows pairs short choices, leaving longer names a full line.
+func ChoiceRows(choices []telego.InlineKeyboardButton) [][]telego.InlineKeyboardButton {
+	var rows [][]telego.InlineKeyboardButton
+	for len(choices) > 0 {
+		n := 1
+		if len(choices) > 1 && utf8.RuneCountInString(choices[0].Text) <= 6 && utf8.RuneCountInString(choices[1].Text) <= 6 {
+			n = 2
+		}
+		rows = append(rows, choices[:n:n])
+		choices = choices[n:]
+	}
+	return rows
 }

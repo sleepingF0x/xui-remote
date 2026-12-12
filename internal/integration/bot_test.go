@@ -436,7 +436,7 @@ func (h *harness) openRule(chat int64, index int) {
 func (h *harness) retarget(chat int64, index int, target string) {
 	h.t.Helper()
 	h.openRule(chat, index)
-	h.press(chat, "改出站")
+	h.press(chat, "更换出站")
 	h.press(chat, target)
 }
 func TestEditDuringApplyIsNeverSilentlyLost(t *testing.T) {
@@ -455,7 +455,7 @@ func TestEditDuringApplyIsNeverSilentlyLost(t *testing.T) {
 	h.retarget(1, 1, "B")
 	h.contains(1, "已暂存")
 	h.send(1, "⚙️ 配置")
-	h.press(1, "✅ 提交并重启")
+	h.press(1, "提交…")
 	confirm := h.last(1)
 	done := make(chan struct{})
 	go func() { defer close(done); h.tap(1, confirm.MessageID, button(confirm, "✅ 确认提交")) }()
@@ -475,10 +475,10 @@ func TestEditDuringApplyIsNeverSilentlyLost(t *testing.T) {
 func TestOldConfirmationDoesNotDeleteAnotherRule(t *testing.T) {
 	h := newHarness(t, initial, nil)
 	h.openRule(1, 2)
-	h.press(1, "🗑 删除")
+	h.press(1, "删除整条")
 	old := h.last(1)
 	h.openRule(1, 1)
-	h.press(1, "🗑 删除")
+	h.press(1, "删除整条")
 	h.press(1, "🗑 确认删除")
 	h.tap(1, old.MessageID, button(old, "🗑 确认删除"))
 	h.contains(1, "刷新")
@@ -494,7 +494,7 @@ func TestNewBalancerRuleUsesBalancerField(t *testing.T) {
 	h.press(1, "auto（均衡器）")
 	h.press(1, "域名 / 分类")
 	h.send(1, "new.test")
-	h.press(1, "末尾")
+	h.press(1, "末尾新建（推荐）")
 	h.contains(1, "已暂存")
 	st, err := h.manager.Pending()
 	if err != nil {
@@ -587,7 +587,7 @@ func TestLongLogIsCompleteUTF8AndValidHTML(t *testing.T) {
 func (h *harness) apply(chat int64) {
 	h.t.Helper()
 	h.send(chat, "⚙️ 配置")
-	h.press(chat, "✅ 提交并重启")
+	h.press(chat, "提交…")
 	h.press(chat, "✅ 确认提交")
 }
 func TestFinalPreviewAndVerificationIgnoreIntermediateTarget(t *testing.T) {
@@ -612,7 +612,7 @@ func TestFinalPreviewAndVerificationIgnoreIntermediateTarget(t *testing.T) {
 	if strings.Contains(h.last(1).Text, "→ B") {
 		t.Fatal("intermediate target in preview")
 	}
-	h.press(1, "✅ 提交并重启")
+	h.press(1, "提交…")
 	h.press(1, "✅ 确认提交")
 	h.contains(1, "1/1")
 	if calls != 1 {
@@ -702,7 +702,7 @@ func TestNetZeroNeverWritesOrRestarts(t *testing.T) {
 	h.retarget(1, 1, "A")
 	h.send(1, "⚙️ 配置")
 	h.contains(1, "没有实际变化")
-	if button(h.last(1), "✅ 提交并重启") != "" {
+	if button(h.last(1), "提交…") != "" {
 		t.Fatal("net-zero draft offers apply")
 	}
 	h.send(1, "/apply")
@@ -715,7 +715,7 @@ func TestNetZeroNeverWritesOrRestarts(t *testing.T) {
 	}
 }
 func TestStaleEditsAndConfirmationsHaveNoEffect(t *testing.T) {
-	for _, action := range []string{"移动", "改出站", "匹配值", "丢弃", "提交", "跨聊天", "未知引用"} {
+	for _, action := range []string{"移动", "更换出站", "匹配值", "丢弃", "提交", "跨聊天", "未知引用"} {
 		t.Run(action, func(t *testing.T) {
 			h := newHarness(t, initial, nil)
 			h.retarget(1, 1, "B")
@@ -726,23 +726,23 @@ func TestStaleEditsAndConfirmationsHaveNoEffect(t *testing.T) {
 				h.openRule(1, 2)
 				old = h.last(1)
 				data = button(old, "↑ 上移")
-			case "改出站":
+			case "更换出站":
 				h.openRule(1, 2)
-				h.press(1, "改出站")
+				h.press(1, "更换出站")
 				old = h.last(1)
 				data = button(old, "C")
 			case "匹配值":
 				h.openRule(1, 2)
-				h.press(1, "改匹配值")
-				h.press(1, "+ 添加值")
+				h.press(1, "管理域名")
+				h.press(1, "添加域名")
 			case "丢弃":
 				h.send(1, "⚙️ 配置")
-				h.press(1, "🗑 丢弃")
+				h.press(1, "丢弃全部")
 				old = h.last(1)
 				data = button(old, "🗑 确认丢弃")
 			case "提交":
 				h.send(1, "⚙️ 配置")
-				h.press(1, "✅ 提交并重启")
+				h.press(1, "提交…")
 				old = h.last(1)
 				data = button(old, "✅ 确认提交")
 			case "跨聊天":
@@ -780,7 +780,7 @@ func TestVerificationTracksFinalPositionsAndSkipsDeletedRules(t *testing.T) {
 	})
 	h.retarget(1, 1, "C")
 	h.openRule(1, 1)
-	h.press(1, "🗑 删除")
+	h.press(1, "删除整条")
 	h.press(1, "🗑 确认删除")
 	h.openRule(1, 2)
 	h.press(1, "↑ 上移")
@@ -892,7 +892,7 @@ func TestPanelConflictAndRollbackPreservePendingDraft(t *testing.T) {
 		t.Fatal("rollback overwrote a pending draft")
 	}
 	h.send(1, "⚙️ 配置")
-	h.press(1, "🗑 丢弃")
+	h.press(1, "丢弃全部")
 	h.press(1, "🗑 确认丢弃")
 	h.send(1, "/rollback")
 	snapshots = h.last(1)
@@ -984,7 +984,7 @@ func TestTargetIdentityDoesNotDependOnDisplaySuffix(t *testing.T) {
 	tpl := strings.ReplaceAll(initial, "\"A\"", "\"auto (balancer)\"")
 	h := newHarness(t, tpl, nil)
 	h.openRule(1, 1)
-	h.press(1, "改出站")
+	h.press(1, "更换出站")
 	choice := h.last(1)
 	for _, row := range choice.Markup.Rows {
 		for _, button := range row {
@@ -1007,15 +1007,15 @@ func TestRepeatedRuleEditsCollapseToOneFinalChange(t *testing.T) {
 	h := newHarness(t, initial, nil)
 	h.retarget(1, 1, "B")
 	h.openRule(1, 1)
-	h.press(1, "改匹配值")
-	h.press(1, "+ 添加值")
+	h.press(1, "管理域名")
+	h.press(1, "添加域名")
 	h.send(1, "new.test")
 	h.openRule(1, 1)
-	h.press(1, "改匹配值")
-	h.press(1, "✕ domain:a.test")
+	h.press(1, "管理域名")
+	h.press(1, "移除 1")
 	h.send(1, "⚙️ 配置")
 	h.contains(1, "待提交的改动（1 项）")
-	for _, want := range []string{"outboundTag", "domain:a.test", "domain:new.test", "修改规则"} {
+	for _, want := range []string{"出站 A → B", "移除 <code>a.test", "新增 <code>new.test", "修改规则"} {
 		h.contains(1, want)
 	}
 	if strings.Contains(h.last(1).Text, "删除规则") {
@@ -1045,9 +1045,9 @@ func TestMenuSwitchCannotResurrectOldPrompt(t *testing.T) {
 		return false
 	})
 	h.openRule(1, 1)
-	h.press(1, "改匹配值")
+	h.press(1, "管理域名")
 	s := h.last(1)
-	data := button(s, "+ 添加值")
+	data := button(s, "添加域名")
 	armed.Store(true)
 	done := make(chan struct{})
 	go func() { defer close(done); h.tap(1, s.MessageID, data) }()
@@ -1077,10 +1077,10 @@ func TestConcurrentEditsKeepEveryAcknowledgedChange(t *testing.T) {
 		return false
 	})
 	h.openRule(1, 1)
-	h.press(1, "改出站")
+	h.press(1, "更换出站")
 	first := h.last(1)
 	h.openRule(2, 2)
-	h.press(2, "改出站")
+	h.press(2, "更换出站")
 	second := h.last(2)
 	armed.Store(true)
 	done := make(chan struct{}, 2)
@@ -1201,7 +1201,7 @@ func TestNewRuleTargetsReachPanelAndNewThenDeletedIsNetZero(t *testing.T) {
 			h.press(1, choice)
 			h.press(1, "域名 / 分类")
 			h.send(1, "new.test")
-			h.press(1, "末尾")
+			h.press(1, "末尾新建（推荐）")
 			h.apply(1)
 			var tpl map[string]any
 			_ = json.Unmarshal(h.live, &tpl)
@@ -1224,9 +1224,9 @@ func TestNewRuleTargetsReachPanelAndNewThenDeletedIsNetZero(t *testing.T) {
 	h.press(1, "A")
 	h.press(1, "域名 / 分类")
 	h.send(1, "new.test")
-	h.press(1, "末尾")
+	h.press(1, "末尾新建（推荐）")
 	h.openRule(1, 4)
-	h.press(1, "🗑 删除")
+	h.press(1, "删除整条")
 	h.press(1, "🗑 确认删除")
 	h.send(1, "/diff")
 	h.contains(1, "没有实际变化")

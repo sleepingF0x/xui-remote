@@ -168,7 +168,7 @@ func TestQuotaAndExpiryEditsKeepEveryOtherField(t *testing.T) {
 	f := newFakeClients()
 	h := newHarness(t, initial, f.serve)
 	h.openClient(1, "alice")
-	h.press(1, "📦 流量额度")
+	h.press(1, "流量额度")
 	h.press(1, "100 GB")
 	h.contains(1, "流量额度已改为 100 GB")
 
@@ -274,7 +274,7 @@ func TestDeletedClientCanBeRestoredWithItsCredentials(t *testing.T) {
 	f := newFakeClients()
 	h := newHarness(t, initial, f.serve)
 	h.openClient(1, "alice")
-	h.press(1, "🗑 删除")
+	h.press(1, "删除客户端")
 	h.press(1, "🗑 确认删除")
 	h.contains(1, "已删除")
 	if f.get("alice") != nil {
@@ -309,7 +309,7 @@ func TestToggleAndResetActOnTheClient(t *testing.T) {
 	if f.get("alice")["enable"] != true {
 		t.Fatal("not re-enabled")
 	}
-	h.press(1, "🔄 清零流量")
+	h.press(1, "清零流量")
 	h.press(1, "确认清零")
 	h.contains(1, "已清零")
 	if f.resets != 1 {

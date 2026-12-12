@@ -85,48 +85,75 @@ func (r Rule) Summary() string {
 
 func (r Rule) matchSummary() string {
 	var parts []string
-	if v := stringsOf(r.Raw["domain"]); len(v) > 0 {
-		parts = append(parts, "domain: "+joinPreview(v, 2))
-	}
-	if v := stringsOf(r.Raw["ip"]); len(v) > 0 {
-		parts = append(parts, "ip: "+joinPreview(v, 2))
-	}
-	if v := scalarString(r.Raw["port"]); v != "" {
-		parts = append(parts, "port: "+v)
-	}
-	if v := scalarString(r.Raw["network"]); v != "" {
-		parts = append(parts, "net: "+v)
-	}
-	if v := stringsOf(r.Raw["inboundTag"]); len(v) > 0 {
-		parts = append(parts, "in: "+joinPreview(v, 2))
-	}
-	if v := stringsOf(r.Raw["protocol"]); len(v) > 0 {
-		parts = append(parts, "proto: "+joinPreview(v, 2))
-	}
-	if v := stringsOf(r.Raw["user"]); len(v) > 0 {
-		parts = append(parts, "user: "+joinPreview(v, 2))
+	for _, field := range []struct{ key, label string }{
+		{"domain", "域名"}, {"ip", "IP"}, {"port", "端口"}, {"network", "网络"},
+		{"inboundTag", "入站"}, {"protocol", "协议"}, {"user", "用户"},
+		{"source", "来源 IP"}, {"sourcePort", "来源端口"}, {"attrs", "属性"},
+	} {
+		v := r.Raw[field.key]
+		text := scalarString(v)
+		if items := stringsOf(v); len(items) > 0 {
+			text = joinPreview(items, 2)
+		}
+		if text != "" {
+			parts = append(parts, field.label+" "+text)
+		}
 	}
 	if len(parts) == 0 {
+		if r.hasOtherConditions() {
+			return "其他条件（见详情）"
+		}
 		return "(无匹配条件)"
 	}
 	return strings.Join(parts, "  ")
 }
 
-// IsCatchAll reports whether the rule constrains nothing that narrows traffic,
-// so every rule after it is unreachable for the traffic class it covers.
-// inboundTag counts as narrowing: a rule scoped to one inbound never sees
-// traffic arriving on another, so it shadows nothing for the rest of them.
-func (r Rule) IsCatchAll() bool {
-	if r.Disabled() {
-		return false
-	}
-	for _, key := range []string{"domain", "ip", "port", "source", "sourcePort", "protocol", "user", "attrs", "inboundTag"} {
-		if has(r.Raw[key]) {
-			return false
+// MatchingValue also searches entries omitted from the two-item summary.
+func (r Rule) MatchingValue(needle string) string {
+	for _, k := range []string{"domain", "ip", "source", "inboundTag", "protocol", "user"} {
+		for _, v := range stringsOf(r.Raw[k]) {
+			if strings.Contains(strings.ToLower(v), needle) {
+				return v
+			}
 		}
 	}
-	return true
+	return ""
 }
+
+func (r Rule) hasOtherConditions() bool {
+	for k, v := range r.Raw {
+		switch k {
+		case "type", "outboundTag", "balancerTag", "ruleTag", "comment", "enabled", "network":
+			continue
+		}
+		if has(v) {
+			return true
+		}
+	}
+	return false
+}
+
+// CatchAllScope distinguishes a network-specific fallback from one covering
+// every protocol. An unknown restriction must not hide later rules.
+func (r Rule) CatchAllScope() string {
+	if r.Disabled() || r.hasOtherConditions() {
+		return ""
+	}
+	if !has(r.Raw["network"]) {
+		return "全部"
+	}
+	switch strings.ToLower(strings.ReplaceAll(scalarString(r.Raw["network"]), " ", "")) {
+	case "tcp,udp", "udp,tcp":
+		return "全部"
+	case "tcp":
+		return "TCP"
+	case "udp":
+		return "UDP"
+	}
+	return ""
+}
+
+func (r Rule) IsCatchAll() bool { return r.CatchAllScope() == "全部" }
 
 // SetTarget points the rule at tag, clearing the other targeting field so a
 // rule never carries both an outboundTag and a balancerTag.
@@ -138,6 +165,17 @@ func (r Rule) SetTarget(tag string, isBalancer bool) {
 	}
 	r.Raw["outboundTag"] = tag
 	delete(r.Raw, "balancerTag")
+}
+
+// MatcherLabel describes explicit domain scopes without changing raw values.
+func MatcherLabel(value string) string {
+	if v, ok := strings.CutPrefix(value, "domain:"); ok {
+		return v + "（含子域名）"
+	}
+	if v, ok := strings.CutPrefix(value, "full:"); ok {
+		return v + "（仅此域名）"
+	}
+	return value
 }
 
 // MatchValues returns the rule's domain or ip matchers, whichever it uses.
@@ -230,7 +268,7 @@ func SafeFloor(rules []Rule) int {
 func SuggestPosition(rules []Rule) int {
 	floor := SafeFloor(rules)
 	for i, r := range rules {
-		if r.IsCatchAll() && i >= floor {
+		if r.CatchAllScope() != "" && i >= floor {
 			return i
 		}
 	}
