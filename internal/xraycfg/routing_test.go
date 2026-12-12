@@ -192,7 +192,7 @@ func liveInfraRules() []Rule {
 
 func TestSafeFloorSkipsInfrastructurePrefix(t *testing.T) {
 	if got := SafeFloor(liveInfraRules()); got != 3 {
-		t.Fatalf("SafeFloor() = %d, want 3 (first rule carrying a domain matcher)", got)
+		t.Fatalf("SafeFloor() = %d, want 3 (after the infrastructure rules)", got)
 	}
 }
 
@@ -330,5 +330,19 @@ func TestDisabledRuleIsMarkedAndShadowsNothing(t *testing.T) {
 	r.Raw["enabled"] = true
 	if r.Disabled() || !r.IsCatchAll() {
 		t.Fatal("enabled:true is the normal state")
+	}
+}
+
+func TestSafeFloorLeavesOrdinaryIPRulesMovable(t *testing.T) {
+	ip := rule("proxy", map[string]any{"ip": []any{"192.0.2.1", "geoip:cn"}})
+	if got := SafeFloor([]Rule{ip}); got != 0 {
+		t.Fatalf("only IP rule locked at floor %d", got)
+	}
+	if got := SafeFloor(append([]Rule{ip}, liveInfraRules()...)); got != 4 {
+		t.Fatalf("custom prefix exposed API or private block at floor %d", got)
+	}
+	rules := append(liveInfraRules()[:3], ip, rule("direct", map[string]any{"network": "tcp,udp"}))
+	if floor, suggested := SafeFloor(rules), SuggestPosition(rules); floor != 3 || suggested != 4 {
+		t.Fatalf("floor=%d, suggested=%d, want 3 and 4", floor, suggested)
 	}
 }

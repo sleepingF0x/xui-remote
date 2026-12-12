@@ -23,6 +23,17 @@ func Plan(base, draft json.RawMessage, origins ...[]int) ([]state.Check, error) 
 			continue
 		}
 		checks := ruleChecks(xraycfg.Rule{Index: change.AfterIndex, Raw: change.After})
+		// Appending to a long rule must exercise the new destinations,
+		// even when its first three old values would all pass.
+		if kind, values := (xraycfg.Rule{Raw: change.Before}).MatchValues(); kind != "" && kind == checks[0].Kind {
+			old := make(map[string]bool, len(values))
+			for _, v := range values {
+				old[v] = true
+			}
+			sort.SliceStable(checks, func(i, j int) bool {
+				return !old[checks[i].Value] && old[checks[j].Value]
+			})
+		}
 		out = append(out, checks[:min(3, len(checks))]...)
 	}
 	return out, nil

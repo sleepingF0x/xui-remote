@@ -245,6 +245,29 @@ func TestNewClientWizardCreatesOnTheChosenInbounds(t *testing.T) {
 	}
 }
 
+func TestWizardAcceptsOnlyTheUnitOfTheCurrentStep(t *testing.T) {
+	f := newFakeClients()
+	h := newHarness(t, initial, f.serve)
+	h.send(1, "👥 客户端")
+	h.press(1, "+ 新增客户端")
+	h.send(1, "bob")
+	h.press(1, "下一步 →")
+	h.press(1, "自定义…")
+	h.send(1, "0天")
+	h.contains(1, "请重新发送")
+	h.send(1, "50 GB")
+	h.press(1, "自定义…")
+	h.send(1, "45 GB")
+	h.contains(1, "请重新发送")
+	h.send(1, "45 days")
+	h.contains(1, "确认新增客户端")
+	h.contains(1, "50 GB")
+	h.contains(1, "45 天")
+	if f.get("bob") != nil {
+		t.Fatal("created the client before confirmation")
+	}
+}
+
 // Deleting is the one irreversible client write; undo must restore the same
 // credentials and subscription id so links already handed out keep working.
 func TestDeletedClientCanBeRestoredWithItsCredentials(t *testing.T) {

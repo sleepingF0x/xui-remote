@@ -238,3 +238,19 @@ func TestToAnyProducesTheShapeTheTemplateStores(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateExtendedClassificationsAndRegexps(t *testing.T) {
+	for _, kind := range []string{"ip", "domain"} {
+		for _, invalid := range []string{"ext:", "ext::", "ext::tag", "ext:custom.dat:", "ext:custom.dat:tag:more"} {
+			if validValue(kind, invalid) {
+				t.Errorf("%s accepted %q", kind, invalid)
+			}
+		}
+		if !validValue(kind, "ext:custom.dat:tag") {
+			t.Errorf("%s rejected a valid external category", kind)
+		}
+	}
+	if validValue("domain", "regexp:(") || validValue("domain", "regexp:") || !validValue("domain", "regexp:^a{2,4}") {
+		t.Fatal("regexp validation disagrees with the matcher syntax")
+	}
+}

@@ -207,8 +207,8 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 		return c.Expired()
 	}
 	switch action {
-	case "view":
-		return m.view(c, email, true)
+	case "view", "reopen":
+		return m.view(c, email, action == "view")
 	case "sub":
 		return m.subscription(c, email)
 	case "links":
@@ -280,16 +280,34 @@ func resolve(c *bot.Context, args []string) (string, bool) {
 	return c.Unstash(value)
 }
 
-// viewWithNote shows the client after a change, with what changed on top.
+// A confirmed change stays visible even if the follow-up read fails. Only
+// retry the read: replaying a renewal would add the same days twice.
 func (m *Module) viewWithNote(c *bot.Context, email, note string) error {
-	return m.render(c, email, note, true)
+	return m.afterWrite(c, email, note, nil)
+}
+
+func (m *Module) afterWrite(c *bot.Context, email, note string, warning func(*panel.ClientTraffic) string) error {
+	c.RetireButton()
+	t, err := m.panel.ClientTraffic(email)
+	if err == nil {
+		detail := note
+		if warning != nil {
+			detail += warning(t)
+		}
+		if err := m.render(c, email, t, detail, true); err == nil {
+			return nil
+		}
+		// The panel write also succeeded when Telegram refused the edit.
+		// Post the receipt separately without retrying the write.
+		c.MessageID = 0
+	}
+	return c.Replace(note+"\n\n"+bot.Code(email)+" 的详情暂时无法刷新，请稍后点「刷新」。",
+		bot.Keyboard(bot.InlineRow(
+			bot.Button("🔄 刷新", c.CallbackData("view", stashedRef(c, email))),
+			c.ReturnButton("← 返回列表", "client:list"))))
 }
 
 func (m *Module) view(c *bot.Context, email string, replace bool) error {
-	return m.render(c, email, "", replace)
-}
-
-func (m *Module) render(c *bot.Context, email, note string, replace bool) error {
 	if email == "" {
 		return fmt.Errorf("没有指定客户端")
 	}
@@ -297,7 +315,10 @@ func (m *Module) render(c *bot.Context, email, note string, replace bool) error 
 	if err != nil {
 		return fmt.Errorf("读取客户端失败: %w", err)
 	}
+	return m.render(c, email, t, "", replace)
+}
 
+func (m *Module) render(c *bot.Context, email string, t *panel.ClientTraffic, note string, replace bool) error {
 	var sb strings.Builder
 	if note != "" {
 		sb.WriteString(note + "\n\n")
@@ -327,7 +348,7 @@ func (m *Module) render(c *bot.Context, email, note string, replace bool) error 
 		),
 		bot.InlineRow(
 			bot.Button("🔄 清零流量", c.CallbackData("reset", token)),
-			bot.Button(toggle, c.CallbackData("toggle", token)),
+			bot.Button(toggle, c.StashedData("toggle", token)),
 			bot.Button("🗑 删除", c.CallbackData("del", token)),
 		),
 		bot.InlineRow(
@@ -349,7 +370,7 @@ func (m *Module) subscription(c *bot.Context, email string) error {
 	// Its own message, so the link stays in the chat to copy or forward; its
 	// button adds the QR code rather than navigating the link away.
 	return c.Send(fmt.Sprintf("<b>🔗 %s 的订阅链接</b>\n%s\n\n<i>点链接即可复制，也可以直接转发这条消息。</i>", bot.Escape(email), bot.Code(subURL)),
-		bot.Keyboard(bot.InlineRow(bot.Button("📱 二维码", c.CallbackData("qr", stashedRef(c, email))))))
+		shareKeyboard(c, email, "sub"))
 }
 
 func (m *Module) shareLinks(c *bot.Context, email string) error {
@@ -369,10 +390,20 @@ func (m *Module) shareLinks(c *bot.Context, email string) error {
 	for _, l := range links {
 		sb.WriteString(bot.Code(l) + "\n\n")
 	}
-	token := stashedRef(c, email)
-	return c.Send(sb.String(), bot.Keyboard(bot.InlineRow(
-		bot.Button("🔗 订阅链接", c.CallbackData("sub", token)),
-		bot.Button("📱 二维码", c.CallbackData("qr", token)))))
+	return c.Send(sb.String(), shareKeyboard(c, email, "links"))
+}
+
+// The link and QR code can be forwarded. Leave them intact on return, even
+// when their callbacks expire. The stashed reference also carries the filter.
+func shareKeyboard(c *bot.Context, email, showing string) *telego.InlineKeyboardMarkup {
+	var row []telego.InlineKeyboardButton
+	if showing != "sub" {
+		row = append(row, bot.Button("🔗 订阅链接", c.StashedData("sub", inlineRef(email))))
+	}
+	if showing != "qr" {
+		row = append(row, bot.Button("📱 二维码", c.StashedData("qr", inlineRef(email))))
+	}
+	return bot.Keyboard(row, bot.InlineRow(bot.Button("← 返回客户端", c.StashedData("reopen", inlineRef(email)))))
 }
 
 func (m *Module) qr(c *bot.Context, email string) error {
@@ -385,7 +416,7 @@ func (m *Module) qr(c *bot.Context, email string) error {
 		return fmt.Errorf("生成二维码失败: %w", err)
 	}
 	return c.SendPhoto("sub.png", png, "📱 "+bot.Escape(email)+" 的订阅二维码",
-		bot.Keyboard(bot.InlineRow(bot.Button("🔗 订阅链接", c.CallbackData("sub", stashedRef(c, email))))))
+		shareKeyboard(c, email, "qr"))
 }
 
 func (m *Module) traffic(c *bot.Context, email string) error {

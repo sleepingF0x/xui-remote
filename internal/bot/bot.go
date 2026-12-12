@@ -368,13 +368,14 @@ func (b *Bot) onCallback(ctx context.Context, q telego.CallbackQuery) {
 		log.Printf("拒绝来自未授权 chat %d / 用户 %d 的按钮", chatID, q.From.ID)
 		return
 	}
-	tap := &tapState{id: q.ID}
+	tap := &tapState{id: q.ID, data: q.Data}
 	// Whatever happens below, the button stops spinning when handling ends.
 	defer b.answerTap(ctx, tap, "", false)
 
 	messageID := 0
 	if msg, ok := q.Message.(*telego.Message); ok {
 		messageID = msg.MessageID
+		tap.keyboard = msg.ReplyMarkup
 	}
 	key := fmt.Sprintf("%d:%d:%s", chatID, messageID, q.Data)
 	if !b.claim(key) {
@@ -425,11 +426,18 @@ func (b *Bot) onCallback(ctx context.Context, q telego.CallbackQuery) {
 			_ = c.Expired()
 			return
 		}
-		raw, found := c.Unstash(args[0])
-		if !found || json.Unmarshal([]byte(raw), &ref) != nil || ref.ChatID != chatID {
+		entry, found := b.stash.get(args[0])
+		if !found || json.Unmarshal([]byte(entry.value), &ref) != nil || ref.ChatID != chatID {
+			// An expired tap must not overwrite a shareable link.
+			c.MessageID = 0
 			_ = c.Expired()
 			return
 		}
+		if entry.retired {
+			_ = c.Toast("这次操作已经完成，无需重复点击")
+			return
+		}
+		tap.ref = args[0]
 		action, args = ref.Action, ref.Args
 		c.Revision, c.ReturnTo = ref.Revision, ref.ReturnTo
 	}

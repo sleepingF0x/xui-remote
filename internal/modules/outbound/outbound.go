@@ -34,7 +34,7 @@ func (m *Module) Title() string { return "📡 出站" }
 func (m *Module) Commands() []bot.Command {
 	return []bot.Command{
 		{Name: "outbounds", Description: "出站列表与订阅", Handler: func(c *bot.Context, _ string) error { return m.overview(c, false) }},
-		{Name: "health", Description: "测试所有出站连通性", Handler: func(c *bot.Context, _ string) error { return m.health(c, false) }},
+		{Name: "health", Description: "测试所有出站连通性", Handler: func(c *bot.Context, _ string) error { return m.health(c) }},
 	}
 }
 
@@ -50,7 +50,7 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	case "menu":
 		return m.overview(c, true)
 	case "health":
-		return m.health(c, true)
+		return m.health(c)
 	case "view":
 		return m.view(c, atoi(args, 0))
 	case "del":
@@ -148,7 +148,7 @@ func (m *Module) overview(c *bot.Context, replace bool) error {
 	return send(c, replace, sb.String(), bot.Keyboard(rows...))
 }
 
-func (m *Module) health(c *bot.Context, replace bool) error {
+func (m *Module) health(c *bot.Context) error {
 	tpl, err := m.txn.Inspect()
 	if err != nil {
 		return err

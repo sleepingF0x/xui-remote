@@ -1,6 +1,7 @@
 package routing
 
 import (
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -8,16 +9,13 @@ import (
 	"github.com/mymmrac/telego"
 
 	"github.com/sleepingF0x/xui-remote/internal/bot"
+	"github.com/sleepingF0x/xui-remote/internal/txn"
 	"github.com/sleepingF0x/xui-remote/internal/xraycfg"
 )
 
 // values renders a rule's matchers with one removal button each. Every edit is
 // staged, so a single tap is recoverable by discarding the staging area.
-func (m *Module) values(c *bot.Context, idx int) error {
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) values(c *bot.Context, rules []xraycfg.Rule, idx int) error {
 	if idx < 0 || idx >= len(rules) {
 		return c.Expired()
 	}
@@ -57,11 +55,7 @@ func (m *Module) values(c *bot.Context, idx int) error {
 	return c.Replace(sb.String(), bot.Keyboard(rows...))
 }
 
-func (m *Module) askValueAdd(c *bot.Context, idx int) error {
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) askValueAdd(c *bot.Context, rules []xraycfg.Rule, idx int) error {
 	if idx < 0 || idx >= len(rules) {
 		return fmt.Errorf("规则 %d 不存在", idx+1)
 	}
@@ -78,19 +72,15 @@ func (m *Module) askValueAdd(c *bot.Context, idx int) error {
 		bot.Keyboard(bot.InlineRow(bot.Back(c, "vals", strconv.Itoa(idx)))))
 }
 
-func (m *Module) valueAddReply(c *bot.Context, payload, text string) error {
+func (m *Module) valueAddReply(c *bot.Context, rules []xraycfg.Rule, payload, text string) error {
 	idx, err := strconv.Atoi(payload)
 	if err != nil {
 		return fmt.Errorf("规则序号丢失，请重新选择")
 	}
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
 	if idx < 0 || idx >= len(rules) {
 		return fmt.Errorf("规则 %d 不存在", idx+1)
 	}
-	field, existing := rules[idx].MatchValues()
+	field, _ := rules[idx].MatchValues()
 	if field == "" {
 		return fmt.Errorf("第 %d 条不按域名或 IP 匹配", idx+1)
 	}
@@ -102,38 +92,47 @@ func (m *Module) valueAddReply(c *bot.Context, payload, text string) error {
 			bot.Escape(strings.Join(bad, ", ")), valueHint(field)),
 			bot.Keyboard(bot.InlineRow(bot.Back(c, "vals", payload))))
 	}
-	added := dedupe(existing, values)
-	if len(added) == 0 {
-		c.AwaitWith("valadd", payload)
+	return m.appendValues(c, idx, draft{Kind: field, Values: values})
+}
+
+// A typed addition explicitly names a rule. A quick merge also promises
+// that it is enabled, unconstrained and points at the chosen target.
+func (m *Module) appendValues(c *bot.Context, idx int, d draft) error {
+	summary, err := m.txn.EditAndDescribeAt(c.Revision, "routing", func(tpl map[string]any) (string, error) {
+		rules, err := xraycfg.Rules(tpl)
+		if err != nil {
+			return "", err
+		}
+		if idx < 0 || idx >= len(rules) {
+			return "", txn.ErrStale
+		}
+		r := rules[idx]
+		field, existing := r.MatchValues()
+		if field == "" || field != d.Kind || (d.Target != "" && !canMerge(r, d, xraycfg.SafeFloor(rules))) {
+			return "", txn.ErrStale
+		}
+		added := dedupe(existing, d.Values)
+		if len(added) == 0 {
+			return "", txn.ErrNoChanges
+		}
+		r.Raw[field] = toAny(append(existing, added...))
+		return fmt.Sprintf("规则 %d 添加 %s: %s", idx+1, field, strings.Join(added, ", ")), nil
+	})
+	if errors.Is(err, txn.ErrNoChanges) {
+		if d.Target != "" {
+			return c.Toast("这些值已经都在这条规则里了")
+		}
+		c.AwaitWith("valadd", strconv.Itoa(idx))
 		return fmt.Errorf("没有新值可加，它们已经都在规则里了。发送别的值，或点上一条消息的「返回」")
 	}
-
-	summary := fmt.Sprintf("规则 %d 添加 %s: %s", idx+1, field, strings.Join(added, ", "))
-	err = m.txn.EditAt(c.Revision, "routing", summary,
-		func(tpl map[string]any) error {
-			staged, err := xraycfg.Rules(tpl)
-			if err != nil {
-				return err
-			}
-			if idx >= len(staged) {
-				return fmt.Errorf("规则 %d 不存在", idx+1)
-			}
-			staged[idx].Raw[field] = toAny(append(existing, added...))
-			xraycfg.SetRules(tpl, staged)
-			return nil
-		})
 	if err != nil {
-		return err
+		return routeError(c, err)
 	}
 	return m.staged(c, summary)
 }
 
-func (m *Module) deleteValue(c *bot.Context, args []string) error {
+func (m *Module) deleteValue(c *bot.Context, rules []xraycfg.Rule, args []string) error {
 	idx, vi := atoi(args, 0), atoi(args, 1)
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
 	if idx < 0 || idx >= len(rules) {
 		return fmt.Errorf("规则 %d 不存在", idx+1)
 	}
@@ -147,7 +146,7 @@ func (m *Module) deleteValue(c *bot.Context, args []string) error {
 
 	removed := vals[vi]
 	summary := fmt.Sprintf("规则 %d 移除 %s: %s", idx+1, field, removed)
-	err = m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
+	err := m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
 		staged, err := xraycfg.Rules(tpl)
 		if err != nil {
 			return err

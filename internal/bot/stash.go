@@ -16,8 +16,9 @@ const (
 )
 
 type stashEntry struct {
-	value string
-	at    time.Time
+	value   string
+	at      time.Time
+	retired bool
 }
 
 type stash struct {
@@ -46,18 +47,30 @@ func (s *stash) put(value string) string {
 	return token
 }
 
-func (s *stash) get(token string) (string, bool) {
+func (s *stash) get(token string) (stashEntry, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	e, ok := s.items[token]
-	if !ok || time.Since(e.at) > stashTTL {
-		return "", false
+	return e, ok && time.Since(e.at) <= stashTTL
+}
+
+func (s *stash) retire(token string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if e, ok := s.items[token]; ok {
+		e.retired = true
+		s.items[token] = e
 	}
-	return e.value, true
 }
 
 // Stash stores a payload and returns a token short enough for callback data.
 func (c *Context) Stash(value string) string { return c.b.stash.put(value) }
 
 // Unstash resolves a token; ok is false for an expired or unknown button.
-func (c *Context) Unstash(token string) (string, bool) { return c.b.stash.get(token) }
+func (c *Context) Unstash(token string) (string, bool) {
+	e, ok := c.b.stash.get(token)
+	if !ok || e.retired {
+		return "", false
+	}
+	return e.value, true
+}

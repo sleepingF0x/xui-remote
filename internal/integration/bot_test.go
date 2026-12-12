@@ -67,6 +67,7 @@ type harness struct {
 	// refuseAnswers makes Telegram reject callback answers, as it does for a
 	// query answered too late.
 	refuseAnswers atomic.Bool
+	failNextEdit  atomic.Bool
 	deleted       []int
 }
 
@@ -85,6 +86,11 @@ func newHarness(t *testing.T, template string, hook func(http.ResponseWriter, *h
 		w.Header().Set("Content-Type", "application/json")
 		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
 		switch method {
+		case "editMessageText":
+			if h.failNextEdit.Swap(false) {
+				fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"edit rejected"}`)
+				return
+			}
 		case "answerCallbackQuery":
 			var a struct {
 				ID    string `json:"callback_query_id"`
@@ -356,7 +362,37 @@ func (h *harness) press(chat int64, label string) {
 func (h *harness) tap(chat int64, id int, data string) { h.tapAs(chat, chat, id, data) }
 
 func (h *harness) tapAs(chat, user int64, id int, data string) {
-	h.bot.HandleUpdate(context.Background(), telego.Update{CallbackQuery: &telego.CallbackQuery{ID: strconv.FormatInt(chat, 10), From: telego.User{ID: user}, Data: data, Message: &telego.Message{MessageID: id, Chat: chatOf(chat)}}})
+	msg := &telego.Message{MessageID: id, Chat: chatOf(chat)}
+	if s := h.message(chat, id); len(s.Markup.Rows) > 0 {
+		msg.ReplyMarkup = &telego.InlineKeyboardMarkup{InlineKeyboard: s.Markup.Rows}
+	}
+	h.bot.HandleUpdate(context.Background(), telego.Update{CallbackQuery: &telego.CallbackQuery{
+		ID: strconv.FormatInt(chat, 10), From: telego.User{ID: user}, Data: data, Message: msg,
+	}})
+}
+
+// message reconstructs what is on a particular message after text edits
+// and keyboard-only updates, as Telegram supplies it on the next tap.
+func (h *harness) message(chat int64, id int) screen {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	var out screen
+	for _, s := range h.screens {
+		if s.ChatID != chat || s.MessageID != id || s.Toast {
+			continue
+		}
+		if s.Method == "editMessageReplyMarkup" {
+			out.Markup = s.Markup
+		} else {
+			out = s
+		}
+	}
+	for _, deleted := range h.deleted {
+		if deleted == id {
+			return screen{}
+		}
+	}
+	return out
 }
 func (h *harness) contains(chat int64, want string) {
 	h.t.Helper()

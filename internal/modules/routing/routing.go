@@ -3,6 +3,7 @@
 package routing
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"sort"
@@ -49,60 +50,66 @@ func (m *Module) MatchText(input string) []bot.TextOffer {
 }
 
 func (m *Module) Callback(c *bot.Context, action string, args []string) error {
-	// These start from fresh state; everything else acts on what a screen
-	// showed and must still match it.
-	if action != "list" && action != "clearfilter" && action != "quick" {
-		if err := m.txn.CheckVersion(c.Revision); err != nil {
-			return c.Expired()
-		}
-	}
+	// Navigation opens a fresh view. A complete draft goes straight to
+	// the version check inside the edit transaction.
 	switch action {
 	case "list":
 		return m.listPage(c, args, true)
 	case "clearfilter":
 		return m.render(c, 0, "", true)
+	case "quick":
+		return m.quick(c, strings.Join(args, ":"))
+	case "nmerge":
+		return m.merge(c, args)
+	case "np":
+		return m.stageNew(c, args)
+	}
+
+	view, err := m.txn.ViewAt(c.Revision)
+	if err != nil {
+		return routeError(c, err)
+	}
+	rules, err := xraycfg.Rules(view.Template)
+	if err != nil {
+		return err
+	}
+	switch action {
 	case "json":
-		return m.raw(c, atoi(args, 0))
+		return m.raw(c, rules, atoi(args, 0))
 	case "filter":
 		c.Await("filter")
 		return c.Replace("<b>🔍 筛选规则</b>\n\n发送出站名或域名片段，例如 <code>proxy</code> 或 <code>google</code>。",
 			bot.Keyboard(bot.InlineRow(c.ReturnButton("取消", "route:list"))))
 	case "view":
-		return m.view(c, atoi(args, 0))
+		return m.viewWithNote(c, rules, atoi(args, 0), "")
 	case "del":
-		return m.confirmDelete(c, atoi(args, 0))
+		return m.confirmDelete(c, rules, atoi(args, 0))
 	case "delgo":
-		return m.deleteRule(c, atoi(args, 0))
+		return m.deleteRule(c, rules, atoi(args, 0))
 	case "vals":
-		return m.values(c, atoi(args, 0))
+		return m.values(c, rules, atoi(args, 0))
 	case "valadd":
-		return m.askValueAdd(c, atoi(args, 0))
+		return m.askValueAdd(c, rules, atoi(args, 0))
 	case "valdel":
-		return m.deleteValue(c, args)
+		return m.deleteValue(c, rules, args)
 	case "chg":
-		return m.pickNewTarget(c, atoi(args, 0))
+		return m.pickNewTarget(c, view.Template, rules, atoi(args, 0))
 	case "chgset":
-		return m.retarget(c, args)
+		return m.retarget(c, rules, args)
 	case "moveto":
-		return m.askMoveTo(c, atoi(args, 0))
+		return m.askMoveTo(c, rules, atoi(args, 0))
 	case "up":
-		return m.move(c, atoi(args, 0), atoi(args, 0)-1)
+		return m.move(c, rules, atoi(args, 0), atoi(args, 0)-1)
 	case "down":
-		return m.move(c, atoi(args, 0), atoi(args, 0)+1)
+		return m.move(c, rules, atoi(args, 0), atoi(args, 0)+1)
 	case "new":
-		return m.pickTarget(c, draft{})
-	case "quick":
-		return m.quick(c, strings.Join(args, ":"))
+		return m.pickTarget(c, view.Template, draft{})
 	case "nt":
-		return m.pickKind(c, args)
-	case "nmerge":
-		return m.merge(c, args)
+		return m.pickKind(c, rules, args)
 	case "nk":
 		return m.askValue(c, args)
 	case "npick":
-		return m.askPosition(c, args)
-	case "np":
-		return m.stageNew(c, args)
+		return m.askPosition(c, rules, args)
 	}
 	return nil
 }
@@ -285,16 +292,8 @@ func send(c *bot.Context, replace bool, text string, kb *telego.InlineKeyboardMa
 	return c.Send(text, kb)
 }
 
-func (m *Module) view(c *bot.Context, idx int) error {
-	return m.viewWithNote(c, idx, "")
-}
-
 // viewWithNote shows one rule, with the outcome of the last edit on top.
-func (m *Module) viewWithNote(c *bot.Context, idx int, note string) error {
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) viewWithNote(c *bot.Context, rules []xraycfg.Rule, idx int, note string) error {
 	if idx < 0 || idx >= len(rules) {
 		return c.Expired()
 	}
@@ -341,11 +340,7 @@ func (m *Module) viewWithNote(c *bot.Context, idx int, note string) error {
 	return c.Replace(sb.String(), bot.Keyboard(rows...))
 }
 
-func (m *Module) confirmDelete(c *bot.Context, idx int) error {
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) confirmDelete(c *bot.Context, rules []xraycfg.Rule, idx int) error {
 	if idx < 0 || idx >= len(rules) {
 		return fmt.Errorf("规则 %d 不存在", idx+1)
 	}
@@ -358,17 +353,13 @@ func (m *Module) confirmDelete(c *bot.Context, idx int) error {
 		))
 }
 
-func (m *Module) deleteRule(c *bot.Context, idx int) error {
-	current, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) deleteRule(c *bot.Context, current []xraycfg.Rule, idx int) error {
 	if idx < 0 || idx >= len(current) {
 		return fmt.Errorf("规则 %d 不存在", idx+1)
 	}
 	summary := fmt.Sprintf("删除规则 %d (%s → %s)", idx+1, current[idx].Summary(), current[idx].Target())
 
-	err = m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
+	err := m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
 		rules, err := xraycfg.Rules(tpl)
 		if err != nil {
 			return err
@@ -388,11 +379,7 @@ func (m *Module) deleteRule(c *bot.Context, idx int) error {
 
 // move stages a reorder and stays on the moved rule, so pressing ↑ a few times
 // in a row walks it up step by step.
-func (m *Module) move(c *bot.Context, from, to int) error {
-	current, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) move(c *bot.Context, current []xraycfg.Rule, from, to int) error {
 	if from < 0 || from >= len(current) {
 		return c.Expired()
 	}
@@ -410,7 +397,7 @@ func (m *Module) move(c *bot.Context, from, to int) error {
 		return c.Toast("已经是最后一条了")
 	}
 	summary := fmt.Sprintf("规则 %d 移到第 %d 位", from+1, to+1)
-	err = m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
+	err := m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
 		rules, err := xraycfg.Rules(tpl)
 		if err != nil {
 			return err
@@ -431,15 +418,18 @@ func (m *Module) move(c *bot.Context, from, to int) error {
 	}
 	// The draft moved on; the buttons below must carry its new version.
 	c.Revision = view.Version
-	return m.viewWithNote(c, to, fmt.Sprintf("✅ 已移到第 %d 位（已暂存）", to+1))
+	rules, err := xraycfg.Rules(view.Template)
+	if err != nil {
+		return err
+	}
+	return m.viewWithNote(c, rules, to, fmt.Sprintf("✅ 已移到第 %d 位（已暂存）", to+1))
 }
 
-func (m *Module) rules() ([]xraycfg.Rule, error) {
-	tpl, err := m.txn.Inspect()
-	if err != nil {
-		return nil, err
+func routeError(c *bot.Context, err error) error {
+	if errors.Is(err, txn.ErrStale) {
+		return c.Expired()
 	}
-	return xraycfg.Rules(tpl)
+	return err
 }
 
 func (m *Module) staged(c *bot.Context, summary string) error {
@@ -500,11 +490,7 @@ func conditionValue(v any) string {
 	return bot.Code(truncateText(value, 240))
 }
 
-func (m *Module) raw(c *bot.Context, idx int) error {
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) raw(c *bot.Context, rules []xraycfg.Rule, idx int) error {
 	if idx < 0 || idx >= len(rules) {
 		return c.Expired()
 	}

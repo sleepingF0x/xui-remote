@@ -96,7 +96,7 @@ func (e badTarget) Error() string { return e.msg }
 // MatchText offers a route lookup for anything that names a destination.
 func (m *Module) MatchText(input string) []bot.TextOffer {
 	r := detect.Classify(input)
-	if !r.IsHostLike() && r.Kind != detect.KindCIDR {
+	if !r.IsHostLike() {
 		return nil
 	}
 	return []bot.TextOffer{{
@@ -187,13 +187,13 @@ func (m *Module) pickUser(c *bot.Context, p probe) error {
 
 func (m *Module) run(c *bot.Context, p probe, replace bool) error {
 	r := detect.Classify(p.Target)
+	if r.Kind == detect.KindCIDR {
+		return badTarget{"路由测试需要具体 IP，不能用网段"}
+	}
 	// A bare name such as "localhost" is still a domain to Xray; only what
 	// cannot be one at all is refused.
 	if r.Kind == detect.KindEmail || r.Value == "" || strings.ContainsAny(r.Value, " \t\n/@") {
 		return badTarget{fmt.Sprintf("“%s” 不是域名或 IP", clip(strings.TrimSpace(p.Target), 40))}
-	}
-	if r.Kind == detect.KindCIDR {
-		return badTarget{"路由测试需要具体 IP，不能用网段"}
 	}
 	p.Target = r.Value
 	if p.Port == 0 {

@@ -5,6 +5,7 @@ package xraycfg
 import (
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 )
 
@@ -203,12 +204,24 @@ func Move(rules []Rule, from, to int) ([]Rule, error) {
 // so a rule placed above the api route can swallow it and take the panel's
 // gRPC API (stats, online clients, route testing) down with it.
 func SafeFloor(rules []Rule) int {
+	floor := 0
 	for i, r := range rules {
-		if has(r.Raw["domain"]) {
-			return i
+		// Protect the API even on a panel with a custom rule before it.
+		if r.Raw["outboundTag"] == "api" || slices.Contains(stringsOf(r.Raw["inboundTag"]), "api") {
+			floor = i + 1
+			continue
+		}
+		// Otherwise only the infrastructure prefix is reserved. A user
+		// IP rule above the first domain rule must still be movable.
+		if i != floor {
+			continue
+		}
+		if slices.Contains(stringsOf(r.Raw["ip"]), "geoip:private") ||
+			(has(r.Raw["protocol"]) && !has(r.Raw["domain"]) && !has(r.Raw["ip"])) {
+			floor++
 		}
 	}
-	return len(rules)
+	return floor
 }
 
 // SuggestPosition returns the index a new rule should take: just before the
@@ -220,9 +233,6 @@ func SuggestPosition(rules []Rule) int {
 		if r.IsCatchAll() && i >= floor {
 			return i
 		}
-	}
-	if floor > len(rules) {
-		return len(rules)
 	}
 	return len(rules)
 }

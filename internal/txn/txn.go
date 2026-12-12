@@ -86,24 +86,40 @@ func digest(raw json.RawMessage) string {
 }
 
 func (m *Manager) CheckVersion(version string) error {
+	_, err := m.ViewAt(version)
+	return err
+}
+
+// ViewAt returns the very template that passed the version check, so drawing
+// one screen never needs a second read that might see a different version.
+func (m *Manager) ViewAt(version string) (*View, error) {
 	if version == "" {
-		return ErrStale
+		return nil, ErrStale
 	}
 	view, err := m.View()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if view.Version != version {
-		return ErrStale
+		return nil, ErrStale
 	}
-	return nil
+	return view, nil
 }
 
 func (m *Manager) EditAt(version, module, summary string, mutate func(map[string]any) error) error {
+	_, err := m.EditAndDescribeAt(version, module, func(tpl map[string]any) (string, error) {
+		return summary, mutate(tpl)
+	})
+	return err
+}
+
+// EditAndDescribeAt derives the entry and its summary together from the
+// version-checked template, e.g. when only some requested values are new.
+func (m *Manager) EditAndDescribeAt(version, module string, mutate func(map[string]any) (string, error)) (string, error) {
 	if version == "" {
-		return ErrStale
+		return "", ErrStale
 	}
-	return m.edit(version, module, summary, nil, mutate)
+	return m.edit(version, module, nil, mutate)
 }
 
 // Edit applies mutate to the staged draft, opening staging from the live
@@ -114,44 +130,48 @@ func (m *Manager) Edit(module, summary string, mutate func(tpl map[string]any) e
 
 // EditWithChecks is Edit plus assertions to verify once the change is applied.
 func (m *Manager) EditWithChecks(module, summary string, checks []state.Check, mutate func(tpl map[string]any) error) error {
-	return m.edit("", module, summary, checks, mutate)
+	_, err := m.edit("", module, checks, func(tpl map[string]any) (string, error) {
+		return summary, mutate(tpl)
+	})
+	return err
 }
 
-func (m *Manager) edit(version, module, summary string, checks []state.Check, mutate func(tpl map[string]any) error) error {
+func (m *Manager) edit(version, module string, checks []state.Check, mutate func(map[string]any) (string, error)) (string, error) {
 	if !m.mu.TryLock() {
-		return ErrBusy
+		return "", ErrBusy
 	}
 	defer m.mu.Unlock()
 	st, err := m.store.LoadStaging()
 	if errors.Is(err, state.ErrNoStaging) {
 		live, liveErr := m.panel.GetXraySetting()
 		if liveErr != nil {
-			return liveErr
+			return "", liveErr
 		}
 		if version != "" && version != fmt.Sprintf("live:%d:%s", m.epoch.Load(), digest(live.Template)) {
-			return ErrStale
+			return "", ErrStale
 		}
 		st = &state.Staging{Base: live.Template, Draft: live.Template}
 	} else if err != nil {
-		return err
+		return "", err
 	} else if version != "" && version != "draft:"+st.Revision+":"+digest(st.Draft) {
-		return ErrStale
+		return "", ErrStale
 	}
 
 	var tpl map[string]any
 	if err := json.Unmarshal(st.Draft, &tpl); err != nil {
-		return fmt.Errorf("配置模板不是合法 JSON 对象: %w", err)
+		return "", fmt.Errorf("配置模板不是合法 JSON 对象: %w", err)
 	}
-	if err := mutate(tpl); err != nil {
-		return err
+	summary, err := mutate(tpl)
+	if err != nil {
+		return "", err
 	}
 	draft, err := json.MarshalIndent(tpl, "", "  ")
 	if err != nil {
-		return err
+		return "", err
 	}
 	origins, err := xraycfg.TrackRuleOrigins(st.Base, st.Draft, draft, st.RuleOrigins)
 	if err != nil {
-		return err
+		return "", err
 	}
 	st.RuleOrigins = origins
 	st.Draft = draft
@@ -159,7 +179,10 @@ func (m *Manager) edit(version, module, summary string, checks []state.Check, mu
 	st.Entries = append(st.Entries, state.StagedEntry{
 		At: time.Now(), Module: module, Summary: summary, Checks: checks,
 	})
-	return m.store.SaveStaging(st)
+	if err := m.store.SaveStaging(st); err != nil {
+		return "", err
+	}
+	return summary, nil
 }
 
 // Inspect parses the live template without staging anything, for read-only views.

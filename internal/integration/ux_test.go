@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 )
 
@@ -275,5 +276,74 @@ func TestFailedTypedStepReplacesItsPlaceholder(t *testing.T) {
 	got := h.last(1)
 	if !strings.Contains(got.Text, "unsupported format") || got.Method != "editMessageText" {
 		t.Fatalf("error arrived as %s %q, want an edit of the placeholder", got.Method, got.Text)
+	}
+}
+
+func TestQuickMergeReadsOncePerTapAndProbesTheAddedDomain(t *testing.T) {
+	tpl := strings.Replace(initial, `["domain:b.test"]`, `["domain:b.test","domain:b2.test","domain:b3.test"]`, 1)
+	var h *harness
+	route := routeFirstMatch(&h)
+	var reads atomic.Int32
+	h = newHarness(t, tpl, func(w http.ResponseWriter, r *http.Request) bool {
+		if r.URL.Path == "/xray/" {
+			reads.Add(1)
+		}
+		return route(w, r)
+	})
+	h.send(1, "x.a.test")
+	for _, prefix := range []string{"➕ 加入路由规则", "B", "并入第 2 条"} {
+		h.pressPrefix(1, prefix)
+		if n := reads.Swap(0); n != 1 {
+			t.Fatalf("%s read the template %d times", prefix, n)
+		}
+	}
+	h.contains(1, "已暂存")
+	h.apply(1)
+	h.contains(1, "2/3 通过")
+	h.contains(1, "取样 x.a.test → <b>A</b>，期望 <b>B</b>")
+}
+
+func TestMovedIPRuleCanMoveBackAndAcceptAMerge(t *testing.T) {
+	tpl := strings.Replace(initial, `"domain":["domain:b.test"]`, `"ip":["192.0.2.100"]`, 1)
+	h := newHarness(t, tpl, nil)
+	h.openRule(1, 2)
+	h.press(1, "↑ 上移")
+	h.contains(1, "192.0.2.100")
+	h.press(1, "↓ 下移")
+	h.contains(1, "已移到第 2 位")
+	h.press(1, "↑ 上移")
+	h.send(1, "192.0.2.0/24")
+	if button(h.last(1), "🧪 测试走哪个出站") != "" {
+		t.Fatal("cannot route-test an entire network")
+	}
+	h.press(1, "➕ 加入路由规则")
+	h.press(1, "B")
+	h.pressPrefix(1, "并入第 1 条")
+	if got, _ := json.Marshal(h.draftRules()[0]["ip"]); string(got) != `["192.0.2.100","192.0.2.0/24"]` {
+		t.Fatalf("unexpected IP merge: %s", got)
+	}
+	h.send(1, "/test")
+	h.send(1, "192.0.2.0/24")
+	h.contains(1, "具体 IP")
+	h.send(1, "192.0.2.100")
+	h.contains(1, "→ 走")
+}
+
+func TestInvalidMatchersNeverReachTheDraft(t *testing.T) {
+	h := newHarness(t, initial, nil)
+	h.openRule(1, 1)
+	h.press(1, "改匹配值")
+	h.press(1, "+ 添加值")
+	for _, bad := range []string{"regexp:(", "ext::", "ext:list.dat:", "ext::group"} {
+		h.send(1, "new.test "+bad)
+		h.contains(1, "这些值用不了")
+		if _, err := h.manager.Pending(); err == nil {
+			t.Fatalf("invalid batch staged for %s", bad)
+		}
+	}
+	h.send(1, "a.test new.test new.test regexp:^a{2,4}")
+	h.contains(1, "已暂存")
+	if got, _ := json.Marshal(h.draftRules()[0]["domain"]); string(got) != `["domain:a.test","domain:new.test","regexp:^a{2,4}"]` {
+		t.Fatalf("duplicate or damaged matchers: %s", got)
 	}
 }

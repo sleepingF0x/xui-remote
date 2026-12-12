@@ -42,6 +42,9 @@ type Context struct {
 type tapState struct {
 	mu       sync.Mutex
 	id       string
+	data     string
+	ref      string
+	keyboard *telego.InlineKeyboardMarkup
 	answered bool
 	// touched is set once this interaction has put anything on screen, so a
 	// later error is shown in a message rather than a popup over a screen that
@@ -95,21 +98,46 @@ func (c *Context) Toast(text string) error {
 	if c.answer(text, false) {
 		return nil
 	}
-	return c.Send(html.EscapeString(text), c.moduleKeyboard())
+	// A late answer needs its own message. The next Replace still belongs
+	// to the original button, especially when it was a confirmation.
+	notice := *c
+	return notice.Send(html.EscapeString(text), c.moduleKeyboard())
 }
 
-// Progress replaces the screen with a placeholder while slow work runs. It
-// drops the buttons, so the same action cannot be started twice, and if the
-// work then fails the error takes the placeholder's place.
-func (c *Context) Progress(text string) error {
+// Progress drops the action that started the work. Any controls offered
+// while it runs must leave the placeholder for the result to replace.
+func (c *Context) Progress(text string, keyboard ...*telego.InlineKeyboardMarkup) error {
 	c.answer("", false)
-	err := c.Replace("⏳ " + text)
-	if c.tap != nil {
+	err := c.Replace("⏳ "+text, keyboard...)
+	if err == nil && c.tap != nil {
 		c.tap.mu.Lock()
 		c.tap.progress = true
 		c.tap.mu.Unlock()
 	}
 	return err
+}
+
+// RemoveTappedButton preserves the original callbacks, including their
+// configuration versions. Never reissue old actions against a fresh view.
+func (c *Context) RemoveTappedButton(fallback *telego.InlineKeyboardMarkup) {
+	var rows [][]telego.InlineKeyboardButton
+	if c.tap != nil && c.tap.keyboard != nil {
+		for _, row := range c.tap.keyboard.InlineKeyboard {
+			var kept []telego.InlineKeyboardButton
+			for _, b := range row {
+				if b.CallbackData != c.tap.data {
+					kept = append(kept, b)
+				}
+			}
+			if len(kept) > 0 {
+				rows = append(rows, kept)
+			}
+		}
+	}
+	if len(rows) != 0 {
+		fallback = Keyboard(rows...)
+	}
+	c.DropButtons(fallback)
 }
 
 // Delete removes the message the tapped button belongs to, falling back to a
@@ -279,10 +307,23 @@ func (c *Context) AwaitWith(key, payload string) {
 // CallbackData builds a namespaced callback for this module.
 func (c *Context) CallbackData(action string, args ...string) string {
 	if c.Revision != "" || c.ReturnTo != "" {
-		raw, _ := json.Marshal(callbackRef{Action: action, Args: args, Revision: c.Revision, ReturnTo: c.ReturnTo, ChatID: c.ChatID})
-		return CallbackData(c.Module, "ref", c.Stash(string(raw)))
+		return c.StashedData(action, args...)
 	}
 	return CallbackData(c.Module, action, args...)
+}
+
+// StashedData gives a button its own reference even without a revision or
+// return path. A successful write can retire it before refreshing the screen.
+func (c *Context) StashedData(action string, args ...string) string {
+	raw, _ := json.Marshal(callbackRef{Action: action, Args: args, Revision: c.Revision, ReturnTo: c.ReturnTo, ChatID: c.ChatID})
+	return CallbackData(c.Module, "ref", c.Stash(string(raw)))
+}
+
+// RetireButton prevents a queued second tap from repeating a completed write.
+func (c *Context) RetireButton() {
+	if c.tap != nil && c.tap.ref != "" {
+		c.b.stash.retire(c.tap.ref)
+	}
 }
 
 func CallbackData(module, action string, args ...string) string {

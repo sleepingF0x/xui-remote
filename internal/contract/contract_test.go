@@ -150,6 +150,11 @@ func TestPanelContract(t *testing.T) {
 			if d, _ := p.GetClient(email); d == nil || d.Bool("enable") {
 				t.Fatal("not disabled")
 			}
+			// The detail screen and renewal warning share this single read.
+			traffic, err := p.ClientTraffic(email)
+			if err != nil || traffic.Enable || traffic.Total != 100<<30 || traffic.ExpiryTime != expiry {
+				t.Fatalf("disabled client detail disagrees with the record: %+v, %v", traffic, err)
+			}
 			if err := p.SetClientEnabled(email, true); err != nil {
 				t.Fatal(err)
 			}

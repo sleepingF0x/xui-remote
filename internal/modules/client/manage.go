@@ -81,7 +81,10 @@ func (m *Module) manageCallback(c *bot.Context, action string, args []string) (b
 	if !ok {
 		return true, c.Expired()
 	}
-	n, _ := strconv.Atoi(value)
+	n, err := strconv.Atoi(value)
+	if (action == "expset" || action == "quotaset") && (err != nil || n < 0 || n > maxNumber) {
+		return true, c.Expired()
+	}
 	switch action {
 	case "exp":
 		return true, m.expiryMenu(c, email)
@@ -99,7 +102,7 @@ func (m *Module) manageCallback(c *bot.Context, action string, args []string) (b
 		return true, m.setQuota(c, email, n)
 	case "reset":
 		return true, c.Replace(fmt.Sprintf("确认把 <b>%s</b> 的已用流量清零？\n\n<i>清零后无法恢复原来的用量记录。</i>", bot.Escape(email)), bot.Keyboard(
-			bot.InlineRow(bot.Button("确认清零", c.CallbackData("resetgo", stashedRef(c, email)))),
+			bot.InlineRow(bot.Button("确认清零", c.StashedData("resetgo", stashedRef(c, email)))),
 			bot.InlineRow(bot.BackTo(c, "取消", "view", stashedRef(c, email))),
 		))
 	case "resetgo":
@@ -113,7 +116,7 @@ func (m *Module) manageCallback(c *bot.Context, action string, args []string) (b
 	case "del":
 		return true, c.Replace(fmt.Sprintf("确认删除 <b>%s</b>？\n\n它的订阅链接和分享链接会立即失效。删除后可以撤销：撤销会用原来的凭据重建，链接恢复可用，但已用流量清零。",
 			bot.Escape(email)), bot.Keyboard(
-			bot.InlineRow(bot.Button("🗑 确认删除", c.CallbackData("delgo", stashedRef(c, email)))),
+			bot.InlineRow(bot.Button("🗑 确认删除", c.StashedData("delgo", stashedRef(c, email)))),
 			bot.InlineRow(bot.BackTo(c, "取消", "view", stashedRef(c, email))),
 		))
 	case "delgo":
@@ -137,7 +140,11 @@ func (m *Module) PromptWith(c *bot.Context, key, payload, text string) error {
 		if !ok {
 			return c.Expired()
 		}
-		n, err := positiveNumber(text)
+		parse := parseQuota
+		if key == "newdays" {
+			parse = parseDays
+		}
+		n, err := parse(text)
 		if err != nil {
 			c.AwaitWith(key, payload)
 			return c.Send("⚠️ "+err.Error()+"，请重新发送：", cancelWizard(c))
@@ -149,14 +156,14 @@ func (m *Module) PromptWith(c *bot.Context, key, payload, text string) error {
 		d.Days = n
 		return m.wizardConfirm(c, d, false)
 	case "expdays":
-		n, err := positiveNumber(text)
+		n, err := parseDays(text)
 		if err != nil || n == 0 {
 			c.AwaitWith(key, payload)
-			return c.Send("⚠️ 需要一个大于 0 的整数天数，请重新发送：", cancelToClient(c, payload))
+			return c.Send(fmt.Sprintf("⚠️ 请输入 1 到 %d 之间的天数，例如 45 天。", maxNumber), cancelToClient(c, payload))
 		}
 		return m.setExpiryFromToday(c, payload, n)
 	case "quotagb":
-		n, err := positiveNumber(text)
+		n, err := parseQuota(text)
 		if err != nil {
 			c.AwaitWith(key, payload)
 			return c.Send("⚠️ "+err.Error()+"，请重新发送：", cancelToClient(c, payload))
@@ -179,14 +186,26 @@ func cancelWizard(c *bot.Context) *telego.InlineKeyboardMarkup {
 // and day-to-date arithmetic cannot overflow.
 const maxNumber = 100000
 
-func positiveNumber(text string) (int, error) {
+func parseQuota(text string) (int, error) {
+	return parseAmount(text, "请输入整数流量，例如 100 GB，0 表示不限", "GB", "G")
+}
+
+func parseDays(text string) (int, error) {
+	return parseAmount(text, "请输入整数天数，例如 30 天，0 表示不限期", "天", "DAYS", "DAY", "D")
+}
+
+// Allow a bare number or one unit belonging to the current question.
+func parseAmount(text, hint string, units ...string) (int, error) {
 	s := strings.ToUpper(strings.TrimSpace(text))
-	for _, suffix := range []string{"GB", "G", "天", "DAYS", "DAY", "D"} {
-		s = strings.TrimSpace(strings.TrimSuffix(s, suffix))
+	for _, unit := range units {
+		if number, ok := strings.CutSuffix(s, unit); ok {
+			s = strings.TrimSpace(number)
+			break
+		}
 	}
 	n, err := strconv.Atoi(s)
-	if err != nil || n < 0 {
-		return 0, errors.New("需要一个不小于 0 的整数")
+	if err != nil || n < 0 || strings.HasPrefix(s, "-") {
+		return 0, errors.New(hint)
 	}
 	if n > maxNumber {
 		return 0, fmt.Errorf("数字太大了，最多 %d", maxNumber)
@@ -251,7 +270,13 @@ func (m *Module) wizard(c *bot.Context, action string, args []string) error {
 	if !ok {
 		return c.Expired()
 	}
-	n, _ := strconv.Atoi(value)
+	n, err := strconv.Atoi(value)
+	if (action == "nq" || action == "nd") && (err != nil || n < 0 || n > maxNumber) {
+		return c.Expired()
+	}
+	if action == "ntog" && (err != nil || n <= 0) {
+		return c.Expired()
+	}
 	switch action {
 	case "ntog":
 		if i := indexOf(d.Inbounds, n); i >= 0 {
@@ -360,7 +385,7 @@ func (m *Module) wizardConfirm(c *bot.Context, d newDraft, replace bool) error {
 	body := fmt.Sprintf("<b>确认新增客户端</b>\n\n名字：%s\n入站：%s\n流量：%s\n有效期：%s",
 		bot.Escape(d.Email), bot.Escape(strings.Join(names, "、")), quotaLabel(d.QuotaGB), daysLabel(d.Days))
 	return send(c, replace, body, bot.Keyboard(
-		bot.InlineRow(bot.Button("✅ 创建", c.CallbackData("ngo", d.stash(c)))),
+		bot.InlineRow(bot.Button("✅ 创建", c.StashedData("ngo", d.stash(c)))),
 		bot.InlineRow(bot.BackTo(c, "取消新增", "list")),
 	))
 }
@@ -401,7 +426,7 @@ func (m *Module) create(c *bot.Context, d newDraft) error {
 	if err := m.panel.CreateClient(client, d.Inbounds); err != nil {
 		return fmt.Errorf("创建客户端失败: %w", err)
 	}
-	return m.viewWithNote(c, d.Email, "✅ 已创建。点下方「订阅链接」或「二维码」发给使用者。")
+	return m.viewWithNote(c, d.Email, "✅ 已创建。可用「订阅链接」或「二维码」分享。")
 }
 
 func (m *Module) expiryMenu(c *bot.Context, email string) error {
@@ -416,12 +441,12 @@ func (m *Module) expiryMenu(c *bot.Context, email string) error {
 	}
 	var row []telego.InlineKeyboardButton
 	for _, days := range expiryPresets {
-		row = append(row, bot.Button(fmt.Sprintf("+%d 天", days), c.CallbackData("expset", strconv.Itoa(days), ref)))
+		row = append(row, bot.Button(fmt.Sprintf("+%d 天", days), c.StashedData("expset", strconv.Itoa(days), ref)))
 	}
 	return c.Replace(fmt.Sprintf("<b>%s 的有效期</b>\n\n当前：%s\n\n续期从%s算起。", bot.Escape(email), expiryText(d.Int("expiryTime")), from), bot.Keyboard(
 		row,
 		bot.InlineRow(
-			bot.Button("不限期", c.CallbackData("expset", "0", ref)),
+			bot.Button("不限期", c.StashedData("expset", "0", ref)),
 			bot.Button("从今天起…天", c.CallbackData("expask", ref)),
 		),
 		bot.InlineRow(bot.BackTo(c, "返回客户端", "view", ref)),
@@ -448,14 +473,14 @@ func (m *Module) setExpiry(c *bot.Context, email string, days int) error {
 	if err != nil {
 		return fmt.Errorf("修改有效期失败: %w", err)
 	}
-	return m.viewWithNote(c, email, "✅ 有效期已改为 "+expiryText(next)+"。"+m.stillDisabled(email))
+	return m.afterWrite(c, email, "✅ 有效期已改为 "+expiryText(next)+"。", stillDisabled)
 }
 
 // stillDisabled reminds that renewing or raising a quota does not re-enable a
 // client the panel switched off when it ran out: the edit writes the flag back
 // unchanged, and it may also have been switched off on purpose.
-func (m *Module) stillDisabled(email string) string {
-	if d, err := m.panel.GetClient(email); err == nil && !d.Bool("enable") {
+func stillDisabled(t *panel.ClientTraffic) string {
+	if !t.Enable {
 		return "\n⚠️ 这个客户端目前是停用状态，修改额度或有效期不会自动启用；需要的话点「▶️ 启用」。"
 	}
 	return ""
@@ -466,7 +491,7 @@ func (m *Module) setExpiryFromToday(c *bot.Context, email string, days int) erro
 	if err := m.panel.UpdateClient(email, func(client map[string]any) { client["expiryTime"] = next }); err != nil {
 		return fmt.Errorf("修改有效期失败: %w", err)
 	}
-	return m.viewWithNote(c, email, "✅ 有效期已改为 "+expiryText(next)+"。"+m.stillDisabled(email))
+	return m.afterWrite(c, email, "✅ 有效期已改为 "+expiryText(next)+"。", stillDisabled)
 }
 
 func (m *Module) quotaMenu(c *bot.Context, email string) error {
@@ -475,9 +500,9 @@ func (m *Module) quotaMenu(c *bot.Context, email string) error {
 		return fmt.Errorf("读取客户端失败: %w", err)
 	}
 	ref := stashedRef(c, email)
-	row := []telego.InlineKeyboardButton{bot.Button("不限", c.CallbackData("quotaset", "0", ref))}
+	row := []telego.InlineKeyboardButton{bot.Button("不限", c.StashedData("quotaset", "0", ref))}
 	for _, gb := range quotaPresets {
-		row = append(row, bot.Button(fmt.Sprintf("%d GB", gb), c.CallbackData("quotaset", strconv.Itoa(gb), ref)))
+		row = append(row, bot.Button(fmt.Sprintf("%d GB", gb), c.StashedData("quotaset", strconv.Itoa(gb), ref)))
 	}
 	return c.Replace(fmt.Sprintf("<b>%s 的流量额度</b>\n\n当前：%s\n\n新额度是总量，已用流量不变。", bot.Escape(email), trafficText(t)), bot.Keyboard(
 		row,
@@ -491,12 +516,12 @@ func (m *Module) setQuota(c *bot.Context, email string, gb int) error {
 		return fmt.Errorf("修改流量额度失败: %w", err)
 	}
 	note := "✅ 流量额度已改为 " + quotaLabel(gb) + "。"
-	if t, err := m.panel.ClientTraffic(email); err == nil && gb > 0 && t.Up+t.Down >= int64(gb)*gib {
-		note += "\n⚠️ 已用流量已经超过新额度，面板会停用这个客户端。"
-	} else {
-		note += m.stillDisabled(email)
-	}
-	return m.viewWithNote(c, email, note)
+	return m.afterWrite(c, email, note, func(t *panel.ClientTraffic) string {
+		if gb > 0 && t.Up+t.Down >= int64(gb)*gib {
+			return "\n⚠️ 已用流量已经达到新额度，面板会停用这个客户端。"
+		}
+		return stillDisabled(t)
+	})
 }
 
 func (m *Module) toggle(c *bot.Context, email string) error {
@@ -534,9 +559,10 @@ func (m *Module) delete(c *bot.Context, email string) error {
 		}
 		return fmt.Errorf("删除失败: %w", err)
 	}
+	c.RetireButton()
 	ref := stashedRef(c, email)
 	return c.Replace(fmt.Sprintf("🗑 已删除 <b>%s</b>。\n\n<i>删错了可以撤销，原来的订阅链接会恢复可用。</i>", bot.Escape(email)), bot.Keyboard(
-		bot.InlineRow(bot.Button("↩️ 撤销删除", c.CallbackData("undo", ref))),
+		bot.InlineRow(bot.Button("↩️ 撤销删除", c.StashedData("undo", ref))),
 		bot.InlineRow(c.ReturnButton("← 返回列表", "client:list")),
 	))
 }

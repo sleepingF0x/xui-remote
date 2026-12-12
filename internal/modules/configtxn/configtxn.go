@@ -42,10 +42,18 @@ func (m *Module) Commands() []bot.Command {
 func (m *Module) Menu(c *bot.Context) error { return m.diff(c, true) }
 
 func (m *Module) Callback(c *bot.Context, action string, args []string) error {
+	if action == "rbpreview" {
+		// Verification still owns this message. Open the confirmation
+		// separately so finishing the probes cannot overwrite it.
+		c.MessageID = 0
+		action = "rb"
+	}
 	switch action {
 	case "apply", "applygo", "applyforce", "discard", "discardgo", "rb", "rbgo":
-		if err := m.txn.CheckVersion(c.Revision); err != nil {
+		if err := m.txn.CheckVersion(c.Revision); errors.Is(err, txn.ErrStale) {
 			return c.Expired()
+		} else if err != nil {
+			return err
 		}
 	}
 	switch action {
@@ -81,28 +89,17 @@ func (m *Module) keep(c *bot.Context, args []string) error {
 	if len(args) == 0 {
 		return c.Expired()
 	}
+	nav := bot.Keyboard(bot.InlineRow(bot.Button("🕓 配置快照", bot.CallbackData(m.Name(), "snaps")), bot.Home()))
 	if err := m.txn.Keep(args[0]); errors.Is(err, txn.ErrNotAwaiting) {
-		c.DropButtons(m.afterKeep(c, args[0]))
+		c.DropButtons(nav)
 		return c.Toast("这次改动已经保留过，或已过了确认期")
 	} else if err != nil {
 		return err
 	}
-	// The report stays readable; only its keep button goes, so it cannot be
-	// mistaken for a still-open decision.
-	c.DropButtons(m.afterKeep(c, args[0]))
+	// Leave the report readable with its original version-bound actions.
+	c.RemoveTappedButton(nav)
 	return c.Send(fmt.Sprintf("✅ <b>已保留改动</b>，不会自动回滚。\n\n以后需要时，仍可在「配置快照」里回滚到提交前的配置（<code>%s</code>）。", bot.Escape(args[0])),
-		bot.Keyboard(bot.InlineRow(bot.Button("🕓 配置快照", bot.CallbackData(m.Name(), "snaps")), bot.Home())))
-}
-
-// afterKeep is a report's keyboard once its change is kept: rollback stays.
-func (m *Module) afterKeep(c *bot.Context, snapshotID string) *telego.InlineKeyboardMarkup {
-	if view, err := m.txn.View(); err == nil {
-		c.Revision = view.Version
-	}
-	return bot.Keyboard(
-		bot.InlineRow(bot.Button("回滚这次改动", c.CallbackData("rb", snapshotID))),
-		bot.InlineRow(bot.Home()),
-	)
+		nav)
 }
 
 // pollInterval is how often the probation deadline is checked. Precision of a
@@ -192,7 +189,7 @@ func (m *Module) diff(c *bot.Context, replace bool) error {
 		sb.WriteString("改来改去又回到了原样，没有实际变化，无需提交。可以丢弃暂存记录。")
 	} else {
 		sb.WriteString(describeChanges(changes))
-		sb.WriteString("\n<i>还没生效。提交会重启 Xray，当前连接会断开几秒。</i>")
+		sb.WriteString("\n<i>改动尚未生效。提交会重启运行中的 Xray，当前连接会断开。</i>")
 	}
 
 	kb := bot.Keyboard(
@@ -228,11 +225,12 @@ func (m *Module) confirmApply(c *bot.Context, replace bool) error {
 	if len(changes) == 0 {
 		return send(c, replace, txn.ErrNoChanges.Error(), bot.Keyboard(bot.InlineRow(bot.Button("返回暂存区", "config:diff"))))
 	}
-	body := fmt.Sprintf("确认提交 <b>%d</b> 项改动？\n\n<b>Xray 会重启，当前所有连接断开几秒。</b>", len(changes))
+	body := fmt.Sprintf("确认提交 <b>%d</b> 项改动？\n\n<b>运行中的 Xray 会重启，当前连接会断开。</b>", len(changes))
 	if m.txn.ConfirmWindow() > 0 {
-		body += fmt.Sprintf("\n\n提交后有 %d 分钟确认期：期间点「保留改动」才算定下来，否则自动恢复原配置。改动万一让你连不上，什么都不用做，到时就会恢复。",
+		body += fmt.Sprintf("\n\n提交后请在 %d 分钟内点「保留改动」。到期未确认且面板配置未再变更时，会自动恢复原配置。",
 			int(m.txn.ConfirmWindow().Minutes()))
 	}
+	body += "\n\n<i>如果 Xray 已手动停止，只保存配置，不启动、不验证，也不进入确认期。</i>"
 	return send(c, replace, body, bot.Keyboard(
 		bot.InlineRow(bot.Button("✅ 确认提交", c.CallbackData("applygo"))),
 		bot.InlineRow(bot.Button("取消", "config:diff")),
@@ -242,7 +240,7 @@ func (m *Module) confirmApply(c *bot.Context, replace bool) error {
 func (m *Module) apply(c *bot.Context, force bool) error {
 	// Watching the core settle takes a few seconds; say so instead of leaving
 	// the confirmation screen sitting there looking untapped.
-	_ = c.Progress("正在提交并重启 Xray，随后检查它是否正常运行…")
+	_ = c.Progress("正在提交配置，检查 Xray 状态…")
 	baseline := m.baseline(c.Revision)
 	res, err := m.txn.ApplyAt(c.Revision, force, c.ChatID)
 	if errors.Is(err, txn.ErrConflict) {
@@ -296,37 +294,42 @@ func (m *Module) apply(c *bot.Context, force bool) error {
 		sb.WriteString(confirmNote(res.ConfirmBy))
 	}
 
-	rows := m.confirmRows(c, res.Snapshot.ID)
+	snapshotID := res.Snapshot.ID
 	if !res.Health.Checked {
 		// routeTest asks the running core, and nothing is running.
-		return c.Replace(sb.String(), bot.Keyboard(append(rows, bot.InlineRow(bot.Home()))...))
+		return c.Replace(sb.String(), m.reportKeyboard(c, snapshotID))
 	}
 	checks, planErr := verify.Plan(res.Base, res.Draft, res.RuleOrigins)
 	if planErr != nil {
-		return c.Replace(sb.String()+"\n验证计划无法生成："+bot.Escape(planErr.Error()), bot.Keyboard(append(rows, bot.InlineRow(bot.Home()))...))
+		return c.Replace(sb.String()+"\n验证计划无法生成："+bot.Escape(planErr.Error()), m.reportKeyboard(c, snapshotID))
 	}
 	if len(checks) == 0 && baseline.Size() == 0 {
-		return c.Replace(sb.String(), bot.Keyboard(append(rows,
-			bot.InlineRow(bot.Button("🧪 去测试路由", "rtest:menu")),
-			bot.InlineRow(bot.Home()),
-		)...))
+		return c.Replace(sb.String(), m.reportKeyboard(c, snapshotID, bot.InlineRow(bot.Button("🧪 去测试路由", "rtest:menu"))))
 	}
-	// Report the apply before verifying: the probes take a few seconds each and
-	// the operator should not be left wondering whether the write landed.
-	summary := sb.String()
-	if err := c.Replace(summary+fmt.Sprintf("\n\n⏳ 正在抽查 %d 项路由…", len(checks)+baseline.Size()), bot.Keyboard(rows...)); err != nil {
+	// The summary can span many messages. Post it once, then turn only
+	// the short progress message into the report.
+	if err := c.Replace(sb.String(), bot.Keyboard(bot.InlineRow(
+		bot.Button("🕓 配置快照", bot.CallbackData(m.Name(), "snaps")), bot.Home()))); err != nil {
 		return err
 	}
+	c.MessageID = 0
+	_ = c.Progress(fmt.Sprintf("正在抽查 %d 项路由…", len(checks)+baseline.Size()),
+		bot.Keyboard(m.confirmRows(c, snapshotID, "rbpreview")...))
 	results := m.verifier.Run(checks)
 	side := collateral{baselined: baseline.Size()}
 	side.drifts, side.checked = m.verifier.Recheck(baseline)
 	if err := m.txn.CheckVersion(res.Version); err != nil {
-		for i := range results {
-			results[i].Skipped = "配置已再次变化，取样不能归属本次提交，请重新测试"
+		// Keep is guarded by the pending snapshot ID, even when the panel
+		// cannot verify the version. Never offer index-based actions here.
+		reason := "暂时无法核对面板上的配置版本"
+		if errors.Is(err, txn.ErrStale) {
+			reason = "配置已再次变化"
 		}
-		side = collateral{stale: true}
+		rows := m.confirmRows(c, snapshotID, "")
+		return c.Replace("⚠️ "+reason+"，无法确认抽查结果是否对应本次提交。请重新测试。",
+			bot.Keyboard(append(rows, bot.InlineRow(bot.Button("🧪 重新测试", "rtest:menu"), bot.Home()))...))
 	}
-	return m.report(c, summary, results, side, res.Snapshot.ID)
+	return m.report(c, results, side, snapshotID)
 }
 
 // baseline records, against the core still running the old config, where the
@@ -350,16 +353,11 @@ type collateral struct {
 	baselined int
 	checked   int
 	drifts    []verify.Drift
-	// stale means the config moved again before the probes finished, so no
-	// difference can be attributed to this apply.
-	stale bool
 }
 
 func (side collateral) render() string {
 	var sb strings.Builder
 	switch {
-	case side.stale:
-		sb.WriteString("\n<b>其他规则</b>\n➖ <i>配置已再次变化，无法判断本次提交是否影响了其他规则</i>\n")
 	case len(side.drifts) > 0:
 		sb.WriteString(fmt.Sprintf("\n<b>其他规则</b>（抽查 %d 条未改动的规则，%d 条的流量去向变了）\n", side.checked, len(side.drifts)))
 		for _, d := range side.drifts {
@@ -374,14 +372,21 @@ func (side collateral) render() string {
 	return sb.String()
 }
 
-// confirmRows offers keep and rollback while the change is on probation, and
-// just rollback afterwards.
-func (m *Module) confirmRows(c *bot.Context, snapshotID string) [][]telego.InlineKeyboardButton {
+// Keep is tied to a snapshot, rollback to the exact applied version.
+func (m *Module) confirmRows(c *bot.Context, snapshotID, rollback string) [][]telego.InlineKeyboardButton {
 	var rows [][]telego.InlineKeyboardButton
 	if pending, ok := m.txn.Awaiting(); ok && pending.SnapshotID == snapshotID {
 		rows = append(rows, bot.InlineRow(bot.Button("✅ 保留改动", bot.CallbackData(m.Name(), "keep", snapshotID))))
 	}
-	return append(rows, bot.InlineRow(bot.Button("回滚这次改动", c.CallbackData("rb", snapshotID))))
+	if rollback != "" {
+		rows = append(rows, bot.InlineRow(bot.Button("回滚这次改动", c.CallbackData(rollback, snapshotID))))
+	}
+	return rows
+}
+
+func (m *Module) reportKeyboard(c *bot.Context, snapshotID string, extra ...[]telego.InlineKeyboardButton) *telego.InlineKeyboardMarkup {
+	rows := append(m.confirmRows(c, snapshotID, "rb"), extra...)
+	return bot.Keyboard(append(rows, bot.InlineRow(bot.Home()))...)
 }
 
 func confirmNote(deadline time.Time) string {
@@ -451,10 +456,7 @@ func coreDetail(h txn.Health) string {
 
 // report renders verification results and, for a rule that did not take
 // effect, names the earlier rule that most likely swallowed it.
-func (m *Module) report(c *bot.Context, summary string, results []verify.Result, side collateral, snapshotID string) error {
-	// The summary no longer promises a check in progress; its buttons stay
-	// until the report below takes over.
-	_ = c.Replace(summary, bot.Keyboard(m.confirmRows(c, snapshotID)...))
+func (m *Module) report(c *bot.Context, results []verify.Result, side collateral, snapshotID string) error {
 	var sb strings.Builder
 	passed, failed := 0, 0
 
@@ -476,30 +478,24 @@ func (m *Module) report(c *bot.Context, summary string, results []verify.Result,
 	}
 
 	head := "<b>验证结果</b>\n<i>取样结果仅代表本次提交，不能代表所有流量。</i>\n\n"
-	if len(results) > 0 {
+	if passed+failed > 0 {
 		head = fmt.Sprintf("<b>验证 %d/%d 通过 · %d 项跳过</b>\n<i>取样结果仅代表本次提交，不能代表所有流量。</i>\n\n", passed, passed+failed, len(results)-passed-failed)
+	} else if len(results) > 0 {
+		head = fmt.Sprintf("<b>未能验证改动 · %d 项跳过</b>\n\n", len(results))
 	}
 	sb.WriteString(side.render())
-	var keep [][]telego.InlineKeyboardButton
-	if pending, ok := m.txn.Awaiting(); ok && pending.SnapshotID == snapshotID {
-		keep = append(keep, bot.InlineRow(bot.Button("✅ 保留改动", bot.CallbackData(m.Name(), "keep", snapshotID))))
-	}
 	if failed == 0 && len(side.drifts) == 0 {
-		return c.Send(head+sb.String(), bot.Keyboard(append(keep, bot.InlineRow(bot.Home()))...))
+		return c.Replace(head+sb.String(), m.reportKeyboard(c, snapshotID))
 	}
 
+	var rows [][]telego.InlineKeyboardButton
 	routeContext := *c
 	routeContext.Module = "route"
 	routeContext.ReturnTo = ""
-	rows := keep
 	if idx, ok := failingRuleIndex(results); ok {
 		rows = append(rows, bot.InlineRow(
 			bot.Button(fmt.Sprintf("调整第 %d 条的位置", idx+1), routeContext.CallbackData("moveto", strconv.Itoa(idx)))))
 	}
-	rows = append(rows,
-		bot.InlineRow(bot.Button("回滚这次改动", c.CallbackData("rb", snapshotID))),
-		bot.InlineRow(bot.Home()),
-	)
 	var notes []string
 	if failed > 0 {
 		notes = append(notes, failureNote(false))
@@ -507,7 +503,7 @@ func (m *Module) report(c *bot.Context, summary string, results []verify.Result,
 	if len(side.drifts) > 0 {
 		notes = append(notes, "未改动的规则流量去向变了：通常是这次改的规则位置太靠前或范围太宽，接走了它们的流量。确认不是有意为之的话，回滚或调整位置。")
 	}
-	return c.Send("⚠️ "+head+sb.String()+"\n<i>"+strings.Join(notes, "\n")+"</i>", bot.Keyboard(rows...))
+	return c.Replace("⚠️ "+head+sb.String()+"\n<i>"+strings.Join(notes, "\n")+"</i>", m.reportKeyboard(c, snapshotID, rows...))
 }
 
 func failingRuleIndex(results []verify.Result) (int, bool) {

@@ -64,11 +64,7 @@ func previewValues(values []string) string {
 
 // pickTarget asks where the traffic goes. A draft that already carries its
 // values, from a domain sent as plain text, goes straight to placement next.
-func (m *Module) pickTarget(c *bot.Context, d draft) error {
-	tpl, err := m.txn.Inspect()
-	if err != nil {
-		return err
-	}
+func (m *Module) pickTarget(c *bot.Context, tpl map[string]any, d draft) error {
 	targets := xraycfg.TargetChoices(tpl)
 	if len(targets) == 0 {
 		return fmt.Errorf("配置里没有任何出站，先到网页面板添加一个")
@@ -111,7 +107,7 @@ func (m *Module) quick(c *bot.Context, value string) error {
 	if len(values) == 0 || len(invalidValues(kind, values)) > 0 {
 		return fmt.Errorf("“%s” 不能用作路由匹配值", value)
 	}
-	return m.pickTarget(c, draft{Kind: kind, Values: values})
+	return m.pickTarget(c, view.Template, draft{Kind: kind, Values: values})
 }
 
 func (m *Module) loadDraft(c *bot.Context, args []string) (draft, bool) {
@@ -126,13 +122,13 @@ func (m *Module) loadDraft(c *bot.Context, args []string) (draft, bool) {
 	return d, err == nil
 }
 
-func (m *Module) pickKind(c *bot.Context, args []string) error {
+func (m *Module) pickKind(c *bot.Context, rules []xraycfg.Rule, args []string) error {
 	d, ok := m.loadDraft(c, args)
 	if !ok {
 		return c.Expired()
 	}
 	if len(d.Values) > 0 {
-		return m.preview(c, d)
+		return m.preview(c, rules, d)
 	}
 	return c.Replace(d.header("2/3")+"\n按什么匹配？",
 		bot.Keyboard(
@@ -169,14 +165,10 @@ func (m *Module) askValue(c *bot.Context, args []string) error {
 		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "取消", "list"))))
 }
 
-func (m *Module) askPosition(c *bot.Context, args []string) error {
+func (m *Module) askPosition(c *bot.Context, rules []xraycfg.Rule, args []string) error {
 	d, ok := m.loadDraft(c, args)
 	if !ok {
 		return c.Expired()
-	}
-	rules, err := m.rules()
-	if err != nil {
-		return err
 	}
 	c.AwaitWith("position", d.encode())
 	return c.Replace(positionPrompt(rules, d),
@@ -189,16 +181,16 @@ func mergeCandidates(rules []xraycfg.Rule, d draft) []xraycfg.Rule {
 	floor := xraycfg.SafeFloor(rules)
 	var out []xraycfg.Rule
 	for _, r := range rules {
-		if r.Index < floor || r.Disabled() || !d.target().Matches(r) {
-			continue
+		if canMerge(r, d, floor) {
+			out = append(out, r)
 		}
-		field, _ := r.MatchValues()
-		if field != d.Kind || !plainRule(r, field) {
-			continue
-		}
-		out = append(out, r)
 	}
 	return out
+}
+
+func canMerge(r xraycfg.Rule, d draft, floor int) bool {
+	field, _ := r.MatchValues()
+	return r.Index >= floor && !r.Disabled() && d.target().Matches(r) && field == d.Kind && plainRule(r, field)
 }
 
 // plainRule reports a rule that matches on field alone.
@@ -216,11 +208,7 @@ func plainRule(r xraycfg.Rule, field string) bool {
 // preview is the last step: where the new values go. Joining an existing rule
 // that already sends traffic to the same place is offered first, because it
 // is what keeps a rule list short.
-func (m *Module) preview(c *bot.Context, d draft) error {
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) preview(c *bot.Context, rules []xraycfg.Rule, d draft) error {
 	suggested := xraycfg.SuggestPosition(rules)
 	floor := xraycfg.SafeFloor(rules)
 	token := c.Stash(d.encode())
@@ -278,38 +266,10 @@ func (m *Module) merge(c *bot.Context, args []string) error {
 	if err != nil {
 		return c.Expired()
 	}
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
-	if idx < 0 || idx >= len(rules) {
+	if d.Target == "" || len(d.Values) == 0 || len(invalidValues(d.Kind, d.Values)) > 0 {
 		return c.Expired()
 	}
-	field, existing := rules[idx].MatchValues()
-	if field != d.Kind || !d.target().Matches(rules[idx]) {
-		return c.Expired()
-	}
-	added := dedupe(existing, d.Values)
-	if len(added) == 0 {
-		return c.Toast("这些值已经都在这条规则里了")
-	}
-	summary := fmt.Sprintf("规则 %d 添加 %s: %s", idx+1, field, strings.Join(added, ", "))
-	err = m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
-		staged, err := xraycfg.Rules(tpl)
-		if err != nil {
-			return err
-		}
-		if idx >= len(staged) {
-			return fmt.Errorf("规则 %d 不存在", idx+1)
-		}
-		staged[idx].Raw[field] = toAny(append(append([]string{}, existing...), added...))
-		xraycfg.SetRules(tpl, staged)
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	return m.staged(c, summary)
+	return m.appendValues(c, idx, d)
 }
 
 // positionPrompt renders the current ordering with the infrastructure prefix
@@ -338,25 +298,27 @@ func positionPrompt(rules []xraycfg.Rule, d draft) string {
 }
 
 func (m *Module) PromptWith(c *bot.Context, key, payload, text string) error {
-	if key != "filter" {
-		if err := m.txn.CheckVersion(c.Revision); err != nil {
-			return c.Expired()
-		}
-	}
-	if key == "position" {
-		return m.positionReply(c, payload, text)
-	}
-	if key == "moveto" {
-		return m.moveToReply(c, payload, text)
-	}
-	if key == "valadd" {
-		return m.valueAddReply(c, payload, text)
-	}
 	if key == "filter" {
 		if strings.TrimSpace(text) == "-" {
 			return m.render(c, 0, "", false)
 		}
 		return m.render(c, 0, strings.TrimSpace(text), false)
+	}
+	view, err := m.txn.ViewAt(c.Revision)
+	if err != nil {
+		return routeError(c, err)
+	}
+	rules, err := xraycfg.Rules(view.Template)
+	if err != nil {
+		return err
+	}
+	switch key {
+	case "position":
+		return m.positionReply(c, rules, payload, text)
+	case "moveto":
+		return m.moveToReply(c, rules, payload, text)
+	case "valadd":
+		return m.valueAddReply(c, rules, payload, text)
 	}
 	if key != "value" {
 		return nil
@@ -377,17 +339,13 @@ func (m *Module) PromptWith(c *bot.Context, key, payload, text string) error {
 			bot.Keyboard(bot.InlineRow(bot.BackTo(c, "取消", "list"))))
 	}
 	d.Values = values
-	return m.preview(c, d)
+	return m.preview(c, rules, d)
 }
 
 // positionReply validates a typed position and stages the rule, re-asking
 // rather than silently clamping so the operator sees why a choice was refused.
-func (m *Module) positionReply(c *bot.Context, payload, text string) error {
+func (m *Module) positionReply(c *bot.Context, rules []xraycfg.Rule, payload, text string) error {
 	d, err := decodeDraft(payload)
-	if err != nil {
-		return err
-	}
-	rules, err := m.rules()
 	if err != nil {
 		return err
 	}
@@ -431,11 +389,7 @@ func validatePositionIn(rules []xraycfg.Rule, text string, insert bool) (int, er
 	return n - 1, nil
 }
 
-func (m *Module) askMoveTo(c *bot.Context, idx int) error {
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) askMoveTo(c *bot.Context, rules []xraycfg.Rule, idx int) error {
 	if idx < 0 || idx >= len(rules) {
 		return fmt.Errorf("规则 %d 不存在", idx+1)
 	}
@@ -471,14 +425,10 @@ func movePrompt(rules []xraycfg.Rule, from int) string {
 	return sb.String()
 }
 
-func (m *Module) moveToReply(c *bot.Context, payload, text string) error {
+func (m *Module) moveToReply(c *bot.Context, rules []xraycfg.Rule, payload, text string) error {
 	from, err := strconv.Atoi(payload)
 	if err != nil {
 		return fmt.Errorf("规则序号丢失，请重新选择")
-	}
-	rules, err := m.rules()
-	if err != nil {
-		return err
 	}
 	to, err := validatePositionIn(rules, text, false)
 	if err != nil {
@@ -489,7 +439,7 @@ func (m *Module) moveToReply(c *bot.Context, payload, text string) error {
 		c.AwaitWith("moveto", payload)
 		return fmt.Errorf("它已经在第 %d 位了，发送别的序号", to+1)
 	}
-	return m.move(c, from, to)
+	return m.move(c, rules, from, to)
 }
 
 func (m *Module) stageNew(c *bot.Context, args []string) error {
@@ -505,40 +455,23 @@ func (m *Module) stageNew(c *bot.Context, args []string) error {
 }
 
 func (m *Module) stage(c *bot.Context, d draft, pos int) error {
-	field := "domain"
-	if d.Kind == "ip" {
-		field = "ip"
+	if (d.Kind != "ip" && d.Kind != "domain") || d.Target == "" || len(d.Values) == 0 || len(invalidValues(d.Kind, d.Values)) != 0 {
+		return c.Expired()
 	}
-	values := make([]any, len(d.Values))
-	for i, v := range d.Values {
-		values[i] = v
-	}
-	rule := xraycfg.Rule{Raw: map[string]any{
-		"type": "field",
-		field:  values,
-	}}
-
-	(xraycfg.Target{Tag: d.Target, Balancer: d.Balancer}).Apply(rule)
-	current, err := m.rules()
-	if err != nil {
-		return err
-	}
-	// Clamp again at commit time: the button carries a position computed when
-	// the preview was drawn, and the rule set may have moved since.
-	pos = xraycfg.ClampPosition(current, pos)
-
-	summary := fmt.Sprintf("新增规则 @%d (%s: %s → %s)",
-		pos+1, field, strings.Join(d.Values, ", "), d.Target)
-	err = m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
+	rule := xraycfg.Rule{Raw: map[string]any{"type": "field", d.Kind: toAny(d.Values)}}
+	d.target().Apply(rule)
+	summary, err := m.txn.EditAndDescribeAt(c.Revision, "routing", func(tpl map[string]any) (string, error) {
 		rules, err := xraycfg.Rules(tpl)
 		if err != nil {
-			return err
+			return "", err
 		}
-		xraycfg.SetRules(tpl, xraycfg.Insert(rules, xraycfg.ClampPosition(rules, pos), rule))
-		return nil
+		at := xraycfg.ClampPosition(rules, pos)
+		xraycfg.SetRules(tpl, xraycfg.Insert(rules, at, rule))
+		return fmt.Sprintf("新增规则 @%d (%s: %s → %s)",
+			at+1, d.Kind, strings.Join(d.Values, ", "), d.Target), nil
 	})
 	if err != nil {
-		return err
+		return routeError(c, err)
 	}
 	return m.staged(c, summary)
 }
@@ -595,13 +528,14 @@ func invalidValues(kind string, values []string) []string {
 var domainValueRe = regexp.MustCompile(`^(?i)[a-z0-9_*]([a-z0-9_*.-]*[a-z0-9_*])?$`)
 
 func validValue(kind, v string) bool {
-	lower := strings.ToLower(v)
+	prefix, rest, _ := strings.Cut(v, ":")
+	if strings.EqualFold(prefix, "ext") {
+		file, category, ok := strings.Cut(rest, ":")
+		return ok && strings.TrimSpace(file) != "" && strings.TrimSpace(category) != "" && !strings.Contains(category, ":")
+	}
 	if kind == "ip" {
-		switch {
-		case strings.HasPrefix(lower, "geoip:"):
-			return len(v) > len("geoip:")
-		case strings.HasPrefix(lower, "ext:"):
-			return strings.Count(v, ":") >= 2
+		if strings.EqualFold(prefix, "geoip") {
+			return rest != ""
 		}
 		if net.ParseIP(v) != nil {
 			return true
@@ -609,24 +543,24 @@ func validValue(kind, v string) bool {
 		_, _, err := net.ParseCIDR(v)
 		return err == nil
 	}
-	prefix, rest, _ := strings.Cut(v, ":")
 	switch strings.ToLower(prefix) {
 	case "domain", "full":
 		// An address belongs in an IP rule; a domain rule never sees one.
 		return rest != "" && net.ParseIP(rest) == nil && domainValueRe.MatchString(rest)
-	case "keyword", "regexp", "geosite":
+	case "regexp":
+		_, err := regexp.Compile(rest)
+		return rest != "" && err == nil
+	case "keyword", "geosite":
 		return rest != ""
-	case "ext":
-		return strings.Contains(rest, ":")
 	}
 	return false
 }
 
 func valueHint(kind string) string {
 	if kind == "ip" {
-		return "IP 规则只接受 IP、网段（如 10.0.0.0/8）、<code>geoip:</code> 或 <code>ext:</code> 分类"
+		return "IP 规则只接受 IP、网段（如 10.0.0.0/8）、<code>geoip:</code> 或 <code>ext:文件名:分类名</code>"
 	}
-	return "域名规则接受域名或 <code>full:</code> <code>keyword:</code> <code>regexp:</code> <code>geosite:</code> <code>ext:</code> 开头的值；IP 请用 IP 规则"
+	return "域名规则接受域名、<code>full:</code>、<code>keyword:</code>、<code>geosite:</code>、<code>ext:文件名:分类名</code> 或 <code>regexp:</code> 加合法正则表达式。IP 请用 IP 规则"
 }
 
 func hasRoutingPrefix(s string) bool {
@@ -659,17 +593,9 @@ func truncateText(s string, max int) string {
 
 // pickNewTarget lists every outbound and balancer as a retarget option for an
 // existing rule; only the target field changes, so the rule keeps its position.
-func (m *Module) pickNewTarget(c *bot.Context, idx int) error {
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
+func (m *Module) pickNewTarget(c *bot.Context, tpl map[string]any, rules []xraycfg.Rule, idx int) error {
 	if idx < 0 || idx >= len(rules) {
 		return fmt.Errorf("规则 %d 不存在", idx+1)
-	}
-	tpl, err := m.txn.Inspect()
-	if err != nil {
-		return err
 	}
 	current := rules[idx].Target()
 
@@ -695,7 +621,7 @@ func (m *Module) pickNewTarget(c *bot.Context, idx int) error {
 		idx+1, bot.Escape(rules[idx].Summary()), bot.Escape(current)), bot.Keyboard(rows...))
 }
 
-func (m *Module) retarget(c *bot.Context, args []string) error {
+func (m *Module) retarget(c *bot.Context, rules []xraycfg.Rule, args []string) error {
 	if len(args) < 2 {
 		return nil
 	}
@@ -712,10 +638,6 @@ func (m *Module) retarget(c *bot.Context, args []string) error {
 		return c.Expired()
 	}
 	tag := selected.Target
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
 	if idx < 0 || idx >= len(rules) {
 		return fmt.Errorf("规则 %d 不存在", idx+1)
 	}

@@ -35,18 +35,23 @@ func (m *Module) Prompt(c *bot.Context, key, text string) error {
 	}
 	_ = c.Progress("正在拉取并解析订阅…")
 	obs, err := m.panel.PreviewOutboundSub(rawURL)
-	if err != nil {
-		return fmt.Errorf("解析失败: %w", err)
-	}
-	if len(obs) == 0 {
-		return fmt.Errorf("这个链接没解析出任何节点")
+	if err != nil || len(obs) == 0 {
+		reason := "这个链接没解析出任何节点"
+		if err != nil {
+			reason = "解析失败：" + bot.Escape(err.Error())
+		}
+		return c.Replace("⚠️ "+reason, bot.Keyboard(
+			bot.InlineRow(bot.Button("🔄 重试解析", c.StashedData("subpreview", rawURL)),
+				bot.Button("换个链接", c.CallbackData("subnew"))),
+			bot.InlineRow(bot.BackTo(c, "取消", "subs")),
+		))
 	}
 
 	token := c.Stash(rawURL)
 	body := fmt.Sprintf("<b>📥 添加出站订阅</b>\n\n%s\n\n解析到 <b>%d</b> 个节点。保存后面板会定期自动刷新。",
 		bot.Code(truncate(rawURL, 80)), len(obs))
 	return c.Replace(body, bot.Keyboard(
-		bot.InlineRow(bot.Button(fmt.Sprintf("确认添加 (%d 个节点)", len(obs)), c.CallbackData("subadd", token))),
+		bot.InlineRow(bot.Button(fmt.Sprintf("确认添加 (%d 个节点)", len(obs)), c.StashedData("subadd", token))),
 		bot.InlineRow(bot.BackTo(c, "取消", "subs")),
 	))
 }
@@ -70,8 +75,9 @@ func (m *Module) addSub(c *bot.Context, args []string) error {
 	if err != nil {
 		return fmt.Errorf("添加失败: %w", err)
 	}
+	c.RetireButton()
 	if _, err := m.panel.RefreshOutboundSub(sub.Id); err != nil {
-		return fmt.Errorf("已添加但首次拉取失败: %w", err)
+		return retryRefresh(c, sub.Id, "订阅已添加，但首次拉取失败", err)
 	}
 	return c.Replace(
 		fmt.Sprintf("✅ 订阅 <b>%s</b> 已添加并拉取。\n\n%s", bot.Escape(sub.Remark), restartNotice()),
@@ -123,7 +129,7 @@ func (m *Module) refreshSub(c *bot.Context, id int) error {
 	_ = c.Progress("正在刷新订阅…")
 	obs, err := m.panel.RefreshOutboundSub(id)
 	if err != nil {
-		return fmt.Errorf("刷新失败: %w", err)
+		return retryRefresh(c, id, "刷新失败", err)
 	}
 	return c.Replace(
 		fmt.Sprintf("✅ 已刷新，拉到 <b>%d</b> 个节点。\n\n%s", len(obs), restartNotice()),
@@ -131,6 +137,13 @@ func (m *Module) refreshSub(c *bot.Context, id int) error {
 			bot.InlineRow(bot.Button("重启 Xray 使其生效", "status:restart")),
 			bot.InlineRow(bot.Button("← 订阅列表", c.CallbackData("subs"))),
 		))
+}
+
+func retryRefresh(c *bot.Context, id int, note string, err error) error {
+	return c.Replace("⚠️ "+note+"："+bot.Escape(err.Error()), bot.Keyboard(
+		bot.InlineRow(bot.Button("🔄 重试刷新", c.CallbackData("subref", strconv.Itoa(id)))),
+		bot.InlineRow(bot.Button("← 订阅列表", c.CallbackData("subs"))),
+	))
 }
 
 func (m *Module) toggleSub(c *bot.Context, id int) error {
