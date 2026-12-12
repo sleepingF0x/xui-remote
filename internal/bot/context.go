@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"log"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/mymmrac/telego"
@@ -29,9 +31,114 @@ type Context struct {
 	ReturnTo       string
 	interaction    uint64
 	obsoletePrompt bool
+	// tap is what this interaction has shown, and the button press it
+	// answers when it is one (an empty id otherwise).
+	tap *tapState
+}
+
+// tapState tracks the one answer a button press gets. Telegram keeps a
+// spinner on the button until it is answered, which doubles as the "working"
+// indicator, and the answer can carry a short toast or a popup alert.
+type tapState struct {
+	mu       sync.Mutex
+	id       string
+	answered bool
+	// touched is set once this interaction has put anything on screen, so a
+	// later error is shown in a message rather than a popup over a screen that
+	// has already moved on.
+	touched bool
+	// progress is set while the screen shows a placeholder that only the
+	// outcome may replace.
+	progress bool
 }
 
 func (c *Context) Ctx() context.Context { return c.ctx }
+
+// answer settles the button press once; later calls do nothing.
+func (c *Context) answer(text string, alert bool) bool {
+	return c.b.answerTap(c.ctx, c.tap, text, alert)
+}
+
+// toastLimit is Telegram's cap on a callback answer's text.
+const toastLimit = 200
+
+func clip(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
+}
+
+func (c *Context) markTouched() {
+	if c.tap != nil {
+		c.tap.mu.Lock()
+		c.tap.touched = true
+		c.tap.progress = false
+		c.tap.mu.Unlock()
+	}
+}
+
+func (c *Context) touched() (touched, progress bool) {
+	if c.tap == nil {
+		return false, false
+	}
+	c.tap.mu.Lock()
+	defer c.tap.mu.Unlock()
+	return c.tap.touched, c.tap.progress
+}
+
+// Toast answers the tapped button with a brief notice that leaves the screen as
+// it is: for "nothing to do" outcomes that do not deserve a message. Outside a
+// button press, where there is nothing to answer, it posts the notice instead.
+func (c *Context) Toast(text string) error {
+	if c.answer(text, false) {
+		return nil
+	}
+	return c.Send(html.EscapeString(text), c.moduleKeyboard())
+}
+
+// Progress replaces the screen with a placeholder while slow work runs. It
+// drops the buttons, so the same action cannot be started twice, and if the
+// work then fails the error takes the placeholder's place.
+func (c *Context) Progress(text string) error {
+	c.answer("", false)
+	err := c.Replace("⏳ " + text)
+	if c.tap != nil {
+		c.tap.mu.Lock()
+		c.tap.progress = true
+		c.tap.mu.Unlock()
+	}
+	return err
+}
+
+// Delete removes the message the tapped button belongs to, falling back to a
+// short note when Telegram no longer allows deleting it.
+func (c *Context) Delete(fallback string) error {
+	if c.MessageID != 0 {
+		err := c.bot.DeleteMessage(c.ctx, &telego.DeleteMessageParams{ChatID: tu.ID(c.ChatID), MessageID: c.MessageID})
+		if err == nil {
+			return nil
+		}
+	}
+	return c.Replace(fallback, Keyboard(InlineRow(Home())))
+}
+
+// DropButtons edits only the keyboard of the tapped message, keeping its text.
+func (c *Context) DropButtons(keyboard *telego.InlineKeyboardMarkup) {
+	if c.MessageID == 0 {
+		return
+	}
+	if keyboard == nil {
+		keyboard = Keyboard()
+	}
+	_, err := c.bot.EditMessageReplyMarkup(c.ctx, &telego.EditMessageReplyMarkupParams{
+		ChatID: tu.ID(c.ChatID), MessageID: c.MessageID, ReplyMarkup: keyboard,
+	})
+	if err != nil && !isUnmodified(err) && !isUneditable(err) {
+		log.Printf("更新按钮失败: %v", err)
+	}
+}
 
 // Send posts a new message, splitting anything over Telegram's size limit.
 func (c *Context) Send(text string, keyboard ...*telego.InlineKeyboardMarkup) error {
@@ -46,10 +153,17 @@ func (c *Context) Send(text string, keyboard ...*telego.InlineKeyboardMarkup) er
 		if i == len(chunks)-1 && len(keyboard) > 0 && keyboard[0] != nil {
 			params = params.WithReplyMarkup(keyboard[0])
 		}
-		if _, err := c.bot.SendMessage(c.ctx, params); err != nil {
+		msg, err := c.bot.SendMessage(c.ctx, params)
+		if err != nil {
 			return err
 		}
+		// A later Replace in the same interaction edits what was just posted,
+		// so "working…" turns into the result instead of a second message.
+		if msg != nil {
+			c.MessageID = msg.MessageID
+		}
 	}
+	c.markTouched()
 	return nil
 }
 
@@ -59,7 +173,15 @@ func (c *Context) Replace(text string, keyboard ...*telego.InlineKeyboardMarkup)
 	if c.obsoletePrompt {
 		return nil
 	}
-	if c.MessageID == 0 || len(text) > telegramMessageLimit {
+	if c.MessageID == 0 {
+		return c.Send(text, keyboard...)
+	}
+	if len(text) > telegramMessageLimit {
+		// Too long to edit in. A placeholder has nothing worth keeping, so it
+		// goes rather than sit above the result saying "working…" forever.
+		if _, progress := c.touched(); progress {
+			_ = c.bot.DeleteMessage(c.ctx, &telego.DeleteMessageParams{ChatID: tu.ID(c.ChatID), MessageID: c.MessageID})
+		}
 		return c.Send(text, keyboard...)
 	}
 	params := &telego.EditMessageTextParams{
@@ -75,8 +197,10 @@ func (c *Context) Replace(text string, keyboard ...*telego.InlineKeyboardMarkup)
 	_, err := c.bot.EditMessageText(c.ctx, params)
 	switch {
 	case err == nil:
+		c.markTouched()
 		return nil
 	case isUnmodified(err):
+		c.markTouched()
 		return nil
 	case isUneditable(err):
 		// A photo or an aged-out message cannot take edited text; the screen
@@ -108,12 +232,37 @@ func isUneditable(err error) bool {
 	return false
 }
 
+// Errorf reports a failure. For a button press that has not changed the screen
+// yet, a popup is the least disruptive: the screen stays, so the same button
+// can simply be tried again. Otherwise the error replaces a progress
+// placeholder or arrives as its own message, always with a way back.
 func (c *Context) Errorf(format string, args ...any) error {
-	body := "⚠️ " + html.EscapeString(fmt.Sprintf(format, args...))
-	if c.Module != "" {
-		return c.Send(body, Keyboard(InlineRow(Button("刷新", CallbackData("core", "open", c.Module)))))
+	msg := fmt.Sprintf(format, args...)
+	touched, progress := c.touched()
+	if !touched && utf8.RuneCountInString(msg) <= toastLimit-4 && c.answer("⚠️ "+msg, true) {
+		return nil
 	}
-	return c.Send(body)
+	body := "⚠️ " + html.EscapeString(msg)
+	if progress {
+		return c.Replace(body, c.moduleKeyboard())
+	}
+	return c.Send(body, c.moduleKeyboard())
+}
+
+// moduleKeyboard leads back to the module's own screen, or to the main menu.
+func (c *Context) moduleKeyboard() *telego.InlineKeyboardMarkup {
+	if m, ok := c.b.byName[c.Module]; ok {
+		return Keyboard(InlineRow(Button("↩️ 返回"+bareTitle(m.Title()), CallbackData("core", "open", c.Module)), Home()))
+	}
+	return Keyboard(InlineRow(Home()))
+}
+
+// bareTitle drops a title's leading emoji, for use inside a sentence or label.
+func bareTitle(title string) string {
+	if _, rest, ok := strings.Cut(title, " "); ok {
+		return rest
+	}
+	return title
 }
 
 // Await routes the chat's next plain message back to this module under key.
@@ -212,8 +361,15 @@ func (c *Context) SendPhoto(name string, data []byte, caption string, keyboard .
 	if len(keyboard) > 0 && keyboard[0] != nil {
 		params = params.WithReplyMarkup(keyboard[0])
 	}
-	_, err := c.bot.SendPhoto(c.ctx, params)
-	return err
+	msg, err := c.bot.SendPhoto(c.ctx, params)
+	if err != nil {
+		return err
+	}
+	if msg != nil {
+		c.MessageID = msg.MessageID
+	}
+	c.markTouched()
+	return nil
 }
 
 // A reference binds an object index to its entire configuration version.
@@ -225,9 +381,11 @@ type callbackRef struct {
 	ChatID             int64
 }
 
+// Expired answers a button whose context is gone: the config changed under it,
+// or the bot restarted and forgot what the button referred to.
 func (c *Context) Expired() error {
-	return c.Replace("配置或按钮已过期，请刷新后重试。", Keyboard(InlineRow(
-		Button("刷新", CallbackData("core", "open", c.Module)))))
+	return c.Replace("这个按钮已失效：配置刚刚变过，或机器人重启过。点「刷新」重新打开。", Keyboard(InlineRow(
+		Button("🔄 刷新", CallbackData("core", "open", c.Module)), Home())))
 }
 func (c *Context) ReturnButton(label, fallback string) telego.InlineKeyboardButton {
 	dest := c.ReturnTo

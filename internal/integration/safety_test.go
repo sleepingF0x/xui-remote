@@ -165,7 +165,7 @@ func TestUnkeptChangeRollsBackAndCanBeRestored(t *testing.T) {
 	}
 
 	h.press(1, "恢复这次改动")
-	h.press(1, "确认回滚")
+	h.press(1, "⏪ 确认回滚")
 	h.contains(1, "已回滚")
 	if !sameJSON(t, h.liveJSON(), applied) {
 		t.Fatal("missed change could not be restored")
@@ -210,7 +210,7 @@ func TestRollbackStartsACoreThatIsDown(t *testing.T) {
 	h.mu.Unlock()
 	h.send(1, "/rollback")
 	h.press(1, "回滚到 "+mustFirstSnapshot(t, h))
-	h.press(1, "确认回滚")
+	h.press(1, "⏪ 确认回滚")
 	h.contains(1, "Xray 运行正常")
 	if h.restarts == 0 {
 		t.Fatal("rollback left a crashed core down")
@@ -290,7 +290,7 @@ func TestListedGroupOnlyAnswersListedMembers(t *testing.T) {
 	before := h.screensFor(groupChat)
 
 	h.sendAs(groupChat, stranger, "/status")
-	h.tapAs(groupChat, stranger, menu.MessageID, button(menu, "刷新"))
+	h.tapAs(groupChat, stranger, menu.MessageID, button(menu, "🔄 刷新"))
 	// A channel post or an anonymous admin carries no sender at all.
 	h.bot.HandleUpdate(context.Background(), telego.Update{Message: &telego.Message{MessageID: 10000, Chat: chatOf(groupChat), Text: "/status"}})
 	if got := h.screensFor(groupChat); got != before {
@@ -298,7 +298,7 @@ func TestListedGroupOnlyAnswersListedMembers(t *testing.T) {
 	}
 
 	// A listed operator still drives the bot from the group.
-	h.tapAs(groupChat, 2, menu.MessageID, button(menu, "刷新"))
+	h.tapAs(groupChat, 2, menu.MessageID, button(menu, "🔄 刷新"))
 	if got := h.screensFor(groupChat); got != before+1 {
 		t.Fatalf("a listed member's tap went unanswered")
 	}

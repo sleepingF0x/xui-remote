@@ -27,7 +27,7 @@ func (m *Module) Commands() []bot.Command {
 	}}
 }
 
-func (m *Module) Menu(c *bot.Context) error { return m.render(c, false) }
+func (m *Module) Menu(c *bot.Context) error { return m.render(c, true) }
 
 func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	switch action {
@@ -36,21 +36,25 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	case "log":
 		return m.showXrayLog(c)
 	case "restart":
-		return c.Replace("确认重启 Xray？\n\n<b>会断开当前所有连接。</b>",
+		return c.Replace("确认重启 Xray？\n\n<b>会断开当前所有连接</b>，客户端一般几秒内自动重连。",
 			bot.Keyboard(
-				bot.InlineRow(bot.Button("确认重启", c.CallbackData("restart_go"))),
-				bot.InlineRow(bot.Button("取消", "core:cancel")),
+				bot.InlineRow(bot.Button("🔁 确认重启", c.CallbackData("restart_go"))),
+				bot.InlineRow(bot.Button("取消", c.CallbackData("refresh"))),
 			))
 	case "restart_go":
+		_ = c.Progress("正在重启 Xray…")
 		if err := m.panel.RestartXray(); err != nil {
 			return fmt.Errorf("重启失败: %w", err)
 		}
 		// The core needs a moment before /server/status reports the new state.
-		time.Sleep(2 * time.Second)
+		time.Sleep(restartSettle)
 		return m.render(c, true)
 	}
 	return nil
 }
+
+// restartSettle is how long the core gets before its new state is read back.
+var restartSettle = 2 * time.Second
 
 func (m *Module) render(c *bot.Context, replace bool) error {
 	s, err := m.panel.Status()
@@ -58,14 +62,15 @@ func (m *Module) render(c *bot.Context, replace bool) error {
 		return fmt.Errorf("读取状态失败: %w", err)
 	}
 
+	// Telegram renders proportional text, so values follow a label and a
+	// colon instead of being padded into columns that never line up.
 	var sb strings.Builder
 	sb.WriteString("<b>📊 运行状态</b>\n\n")
-	sb.WriteString(fmt.Sprintf("Xray      %s  %s\n", stateIcon(s.Xray.State), bot.Escape(s.Xray.Version)))
-	sb.WriteString(fmt.Sprintf("面板      v%s\n", bot.Escape(s.PanelVersion)))
-	sb.WriteString(fmt.Sprintf("运行时长  %s\n", humanUptime(s.Uptime)))
-	sb.WriteString(fmt.Sprintf("CPU       %.1f%%\n", s.Cpu))
-	sb.WriteString(fmt.Sprintf("内存      %s / %s\n", humanBytes(s.Mem.Current), humanBytes(s.Mem.Total)))
-	sb.WriteString(fmt.Sprintf("TCP 连接  %d\n", s.TcpCount))
+	sb.WriteString(fmt.Sprintf("Xray：%s · %s\n", stateIcon(s.Xray.State), bot.Escape(s.Xray.Version)))
+	sb.WriteString(fmt.Sprintf("面板：v%s · 已运行 %s\n", bot.Escape(s.PanelVersion), humanUptime(s.Uptime)))
+	sb.WriteString(fmt.Sprintf("CPU：%.1f%% · 内存：%s / %s\n", s.Cpu, humanBytes(s.Mem.Current), humanBytes(s.Mem.Total)))
+	sb.WriteString(fmt.Sprintf("TCP 连接：%d\n", s.TcpCount))
+	sb.WriteString(fmt.Sprintf("\n<i>更新于 %s</i>\n", time.Now().Format("15:04:05")))
 	switch {
 	case s.Xray.ErrorMsg == "":
 	case strings.EqualFold(s.Xray.State, "running"):
@@ -80,11 +85,11 @@ func (m *Module) render(c *bot.Context, replace bool) error {
 
 	kb := bot.Keyboard(
 		bot.InlineRow(
-			bot.Button("刷新", c.CallbackData("refresh")),
-			bot.Button("错误输出", c.CallbackData("log")),
+			bot.Button("🔄 刷新", c.CallbackData("refresh")),
+			bot.Button("📜 错误输出", c.CallbackData("log")),
 		),
 		bot.InlineRow(
-			bot.Button("重启 Xray", c.CallbackData("restart")),
+			bot.Button("🔁 重启 Xray", c.CallbackData("restart")),
 			bot.Home(),
 		),
 	)
@@ -100,10 +105,11 @@ func (m *Module) showXrayLog(c *bot.Context) error {
 		return fmt.Errorf("读取 Xray 输出失败: %w", err)
 	}
 	if strings.TrimSpace(out) == "" {
-		return c.Send("Xray 没有错误输出。",
+		return c.Replace("<b>Xray 错误输出</b>\n\n没有错误输出。",
 			bot.Keyboard(bot.InlineRow(bot.Back(c, "refresh"))))
 	}
-	return c.Send("<b>Xray 错误输出</b>\n"+bot.Code(out),
+	// A log can outgrow one message, in which case Replace posts it instead.
+	return c.Replace("<b>Xray 错误输出</b>\n"+bot.Code(out),
 		bot.Keyboard(bot.InlineRow(bot.Back(c, "refresh"))))
 }
 

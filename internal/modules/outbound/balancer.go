@@ -41,13 +41,13 @@ func (m *Module) balancers(c *bot.Context) error {
 	}
 	if len(tags) == 0 {
 		return c.Replace("配置里没有负载均衡器。", bot.Keyboard(
-			bot.InlineRow(bot.Button("← 返回", c.CallbackData("menu")))))
+			bot.InlineRow(bot.Button("← 返回出站", c.CallbackData("menu")))))
 	}
 	var rows [][]telego.InlineKeyboardButton
 	for _, tag := range tags {
 		rows = append(rows, bot.InlineRow(bot.Button(tag, c.CallbackData("balpick", c.Stash(tag)))))
 	}
-	rows = append(rows, bot.InlineRow(bot.Button("← 返回", c.CallbackData("menu"))))
+	rows = append(rows, bot.InlineRow(bot.Button("← 返回出站", c.CallbackData("menu"))))
 	return c.Replace(
 		"<b>⚖️ 负载均衡</b>\n\n临时把某个均衡器钉到固定出站。<i>只影响运行时，不写进配置，重启后失效。</i>\n\n选一个均衡器：",
 		bot.Keyboard(rows...))
@@ -55,11 +55,11 @@ func (m *Module) balancers(c *bot.Context) error {
 
 func (m *Module) balancerTargets(c *bot.Context, args []string) error {
 	if len(args) == 0 {
-		return nil
+		return c.Expired()
 	}
 	tag, ok := c.Unstash(args[0])
 	if !ok {
-		return c.Replace("这个按钮已过期，请重新选择。")
+		return c.Expired()
 	}
 	obs, err := m.outbounds()
 	if err != nil {
@@ -89,11 +89,11 @@ func (m *Module) balancerTargets(c *bot.Context, args []string) error {
 
 func (m *Module) setBalancer(c *bot.Context, args []string) error {
 	if len(args) == 0 {
-		return nil
+		return c.Expired()
 	}
 	payload, ok := c.Unstash(args[0])
 	if !ok {
-		return c.Replace("这个按钮已过期，请重新选择。")
+		return c.Expired()
 	}
 	tag, target, _ := strings.Cut(payload, "\x1f")
 	if err := m.panel.OverrideBalancer(tag, target); err != nil {

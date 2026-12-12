@@ -4,6 +4,7 @@ package routetest
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 
@@ -68,7 +69,7 @@ func (m *Module) Commands() []bot.Command {
 
 func (m *Module) Menu(c *bot.Context) error {
 	c.Await("target")
-	return c.Send("发送要测试的<b>域名</b>或 <b>IP</b>：",
+	return c.Replace("<b>🧪 路由测试</b>\n\n发送要测试的<b>域名</b>或 <b>IP</b>，例如 <code>google.com</code>。\n\n<i>测的是线上正在运行的配置。</i>",
 		bot.Keyboard(bot.InlineRow(bot.Home())))
 }
 
@@ -76,8 +77,21 @@ func (m *Module) Prompt(c *bot.Context, key, text string) error {
 	if key != "target" {
 		return nil
 	}
-	return m.run(c, probe{Target: text, Port: defaultPort, Network: defaultNetwork}, false)
+	err := m.run(c, probe{Target: text, Port: defaultPort, Network: defaultNetwork}, false)
+	var bad badTarget
+	if errors.As(err, &bad) {
+		// A typo should not cost the user a trip back through the menu.
+		c.Await("target")
+		return fmt.Errorf("%s，请重新发送", bad.msg)
+	}
+	return err
 }
+
+// badTarget is input that is not a testable destination, as opposed to a
+// failure talking to the panel.
+type badTarget struct{ msg string }
+
+func (e badTarget) Error() string { return e.msg }
 
 // MatchText offers a route lookup for anything that names a destination.
 func (m *Module) MatchText(input string) []bot.TextOffer {
@@ -86,7 +100,7 @@ func (m *Module) MatchText(input string) []bot.TextOffer {
 		return nil
 	}
 	return []bot.TextOffer{{
-		Label:    "查当前路由",
+		Label:    "🧪 测试走哪个出站",
 		Callback: bot.CallbackData("rtest", "ask", r.Value),
 	}}
 }
@@ -94,6 +108,11 @@ func (m *Module) MatchText(input string) []bot.TextOffer {
 func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	switch action {
 	case "menu":
+		// Reached from an apply report whose buttons must stay, so the
+		// question goes in a message of its own.
+		c.MessageID = 0
+		return m.Menu(c)
+	case "again":
 		return m.Menu(c)
 	case "ask":
 		if len(args) == 0 {
@@ -107,11 +126,11 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	}
 	raw, ok := c.Unstash(args[0])
 	if !ok {
-		return c.Replace("这个按钮已过期，请重新测试。")
+		return c.Expired()
 	}
 	p, err := decodeProbe(raw)
 	if err != nil {
-		return err
+		return c.Expired()
 	}
 
 	switch action {
@@ -159,17 +178,22 @@ func (m *Module) pickUser(c *bot.Context, p probe) error {
 		bot.InlineRow(bot.Button("不指定用户", c.CallbackData("user", c.Stash(p.encode())))),
 		bot.InlineRow(bot.Back(c, "run", c.Stash(p.encode()))),
 	)
-	return c.Replace("以哪个用户的身份测试？\n\n<i>限定了 user 的规则，只有指定用户时才可能命中。</i>",
-		bot.Keyboard(rows...))
+	text := "以哪个客户端的身份测试？\n\n<i>限定了用户的规则，只有指定用户时才可能命中。</i>"
+	if page.Filtered > len(page.Items) {
+		text += fmt.Sprintf("\n<i>只列出前 %d 个客户端。</i>", len(page.Items))
+	}
+	return c.Replace(text, bot.Keyboard(rows...))
 }
 
 func (m *Module) run(c *bot.Context, p probe, replace bool) error {
 	r := detect.Classify(p.Target)
-	if r.Value == "" {
-		return fmt.Errorf("认不出 %q 是域名还是 IP", p.Target)
+	// A bare name such as "localhost" is still a domain to Xray; only what
+	// cannot be one at all is refused.
+	if r.Kind == detect.KindEmail || r.Value == "" || strings.ContainsAny(r.Value, " \t\n/@") {
+		return badTarget{fmt.Sprintf("“%s” 不是域名或 IP", clip(strings.TrimSpace(p.Target), 40))}
 	}
 	if r.Kind == detect.KindCIDR {
-		return fmt.Errorf("路由测试需要具体 IP，不能用网段")
+		return badTarget{"路由测试需要具体 IP，不能用网段"}
 	}
 	p.Target = r.Value
 	if p.Port == 0 {
@@ -190,19 +214,23 @@ func (m *Module) run(c *bot.Context, p probe, replace bool) error {
 		return fmt.Errorf("测试失败: %w", err)
 	}
 
+	tpl := m.liveTemplate()
 	var sb strings.Builder
-	sb.WriteString("<b>" + bot.Escape(p.Target) + "</b>\n")
-	sb.WriteString(bot.Escape(describe(p)) + "\n\n")
+	sb.WriteString("<b>🧪 " + bot.Escape(p.Target) + "</b>\n")
+	sb.WriteString("<i>" + bot.Escape(describe(p)) + "</i>\n\n")
 	if !res.Matched {
-		sb.WriteString("→ <b>未匹配任何规则</b>，走默认出站（outbounds 第一条）")
+		sb.WriteString("→ 没有命中任何规则，走默认出站")
+		if def := defaultOutbound(tpl); def != "" {
+			sb.WriteString(" <b>" + bot.Escape(def) + "</b>")
+		}
 	} else {
-		sb.WriteString("→ <b>" + bot.Escape(res.OutboundTag) + "</b>")
+		sb.WriteString("→ 走 <b>" + bot.Escape(res.OutboundTag) + "</b>")
 		if len(res.GroupTags) > 0 {
-			sb.WriteString("\n经过负载均衡: " + bot.Escape(strings.Join(res.GroupTags, " → ")))
+			sb.WriteString("\n经过负载均衡：" + bot.Escape(strings.Join(res.GroupTags, " → ")))
 		}
 	}
-	if n := m.userScopedRules(); p.Email == "" && n > 0 {
-		sb.WriteString(fmt.Sprintf("\n\n⚠️ 有 <b>%d</b> 条规则限定了用户，不指定用户时它们永远匹配不上。", n))
+	if n := userScopedRules(tpl); p.Email == "" && n > 0 {
+		sb.WriteString(fmt.Sprintf("\n\n<i>有 %d 条规则限定了用户，不指定用户时不会命中。点「指定用户」可以按某个客户端的身份测试。</i>", n))
 	}
 	// The probe hits the running core, so a staged edit is invisible here while
 	// the rule list already shows it — without saying so the two look broken.
@@ -212,14 +240,17 @@ func (m *Module) run(c *bot.Context, p probe, replace bool) error {
 	}
 
 	token := c.Stash(p.encode())
-	userLabel := "指定用户…"
+	userLabel := "👤 指定用户"
 	if p.Email != "" {
-		userLabel = "换用户…"
+		userLabel = "👤 换用户"
 	}
 	kb := bot.Keyboard(
-		bot.InlineRow(bot.Button(userLabel, c.CallbackData("askuser", token))),
 		bot.InlineRow(
-			bot.Button("重新测试", c.CallbackData("run", token)),
+			bot.Button(userLabel, c.CallbackData("askuser", token)),
+			bot.Button("🔄 再测一次", c.CallbackData("run", token)),
+		),
+		bot.InlineRow(
+			bot.Button("🔎 测别的地址", c.CallbackData("again")),
 			bot.Home(),
 		),
 	)
@@ -243,15 +274,32 @@ func describe(p probe) string {
 	return fmt.Sprintf("%s · 端口 %d · %s", strings.ToUpper(p.Network), p.Port, user)
 }
 
-// userScopedRules counts rules that can only match when a probe names a user;
-// without one they are silently unreachable and the result misleads.
-func (m *Module) userScopedRules() int {
+// liveTemplate is the running config, or nil when it cannot be read; it only
+// adds context to a result, so a failure just leaves that context out.
+func (m *Module) liveTemplate() map[string]any {
 	setting, err := m.panel.GetXraySetting()
 	if err != nil {
-		return 0
+		return nil
 	}
 	tpl, err := xraycfg.ParseTemplate(setting.Template)
 	if err != nil {
+		return nil
+	}
+	return tpl
+}
+
+// defaultOutbound names the outbound unmatched traffic takes: the first one.
+func defaultOutbound(tpl map[string]any) string {
+	if obs := xraycfg.Outbounds(tpl); len(obs) > 0 {
+		return obs[0].Tag
+	}
+	return ""
+}
+
+// userScopedRules counts rules that can only match when a probe names a user;
+// without one they are silently unreachable and the result misleads.
+func userScopedRules(tpl map[string]any) int {
+	if tpl == nil {
 		return 0
 	}
 	rules, err := xraycfg.Rules(tpl)
@@ -265,6 +313,14 @@ func (m *Module) userScopedRules() int {
 		}
 	}
 	return n
+}
+
+func clip(s string, max int) string {
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max-1]) + "…"
 }
 
 func narrows(v any) bool {

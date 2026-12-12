@@ -19,16 +19,16 @@ func (m *Module) values(c *bot.Context, idx int) error {
 		return err
 	}
 	if idx < 0 || idx >= len(rules) {
-		return fmt.Errorf("规则 %d 不存在", idx+1)
+		return c.Expired()
 	}
 	field, vals := rules[idx].MatchValues()
 	if field == "" {
-		return fmt.Errorf("第 %d 条不按域名或 IP 匹配，没有可编辑的匹配值", idx+1)
+		return c.Toast(fmt.Sprintf("第 %d 条不按域名或 IP 匹配，没有可编辑的匹配值", idx+1))
 	}
 
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("<b>规则 %d 的匹配值</b>（%s）\n→ <b>%s</b>\n\n",
-		idx+1, field, bot.Escape(rules[idx].Target())))
+	sb.WriteString(fmt.Sprintf("<b>规则 %d 的匹配值</b>（%s，共 %d 个）\n→ <b>%s</b>\n\n",
+		idx+1, field, len(vals), bot.Escape(rules[idx].Target())))
 	for i, v := range vals {
 		sb.WriteString(fmt.Sprintf("%d. %s\n", i+1, bot.Code(v)))
 	}
@@ -49,7 +49,9 @@ func (m *Module) values(c *bot.Context, idx int) error {
 			bot.Button("✕ "+truncateText(v, 30), c.CallbackData("valdel", i, strconv.Itoa(vi)))))
 	}
 	if len(vals) == 1 {
-		sb.WriteString("\n<i>只剩一个匹配值，删掉会让规则匹配所有流量 —— 要移除请删整条规则。</i>")
+		sb.WriteString("\n<i>只剩一个匹配值，删掉会让规则匹配所有流量；要移除请删整条规则。</i>")
+	} else {
+		sb.WriteString("\n<i>点 ✕ 移除对应的值（先进暂存区）。</i>")
 	}
 	rows = append(rows, bot.InlineRow(bot.Back(c, "view", i)))
 	return c.Replace(sb.String(), bot.Keyboard(rows...))
@@ -66,11 +68,11 @@ func (m *Module) askValueAdd(c *bot.Context, idx int) error {
 	field, _ := rules[idx].MatchValues()
 	c.AwaitWith("valadd", strconv.Itoa(idx))
 
-	hint := "发送要加入的域名或分类，多个用空格或换行分隔：\n\n" +
-		"<code>predict.fun</code>  后缀匹配\n<code>full:a.b.com</code>  精确\n" +
-		"<code>geosite:cn</code>  官方分类\n<code>ext:custom.dat:CRYPTO</code>  自定义分类"
+	hint := "发送要加入的域名，多个用空格、逗号或换行分隔：\n\n" +
+		"<code>example.com</code>  含所有子域名\n<code>full:a.example.com</code>  只匹配这一个\n" +
+		"<code>geosite:netflix</code>  官方分类\n<code>ext:custom.dat:CRYPTO</code>  自定义分类"
 	if field == "ip" {
-		hint = "发送要加入的 IP、网段或 geoip 分类：\n\n<code>1.1.1.1</code>\n<code>10.0.0.0/8</code>\n<code>geoip:cn</code>"
+		hint = "发送要加入的 IP、网段或分类，多个用空格、逗号或换行分隔：\n\n<code>1.1.1.1</code>\n<code>10.0.0.0/8</code>\n<code>geoip:cn</code>"
 	}
 	return c.Replace(fmt.Sprintf("<b>给规则 %d 添加匹配值</b>\n\n%s", idx+1, hint),
 		bot.Keyboard(bot.InlineRow(bot.Back(c, "vals", strconv.Itoa(idx)))))
@@ -93,10 +95,17 @@ func (m *Module) valueAddReply(c *bot.Context, payload, text string) error {
 		return fmt.Errorf("第 %d 条不按域名或 IP 匹配", idx+1)
 	}
 
-	added := dedupe(existing, normalizeValues(field, text))
+	values := normalizeValues(field, text)
+	if bad := invalidValues(field, values); len(bad) > 0 {
+		c.AwaitWith("valadd", payload)
+		return c.Send(fmt.Sprintf("⚠️ 这些值用不了：%s\n\n%s。请改好后重新发送：",
+			bot.Escape(strings.Join(bad, ", ")), valueHint(field)),
+			bot.Keyboard(bot.InlineRow(bot.Back(c, "vals", payload))))
+	}
+	added := dedupe(existing, values)
 	if len(added) == 0 {
 		c.AwaitWith("valadd", payload)
-		return fmt.Errorf("没有新值可加（可能都已经在规则里了）")
+		return fmt.Errorf("没有新值可加，它们已经都在规则里了。发送别的值，或点上一条消息的「返回」")
 	}
 
 	summary := fmt.Sprintf("规则 %d 添加 %s: %s", idx+1, field, strings.Join(added, ", "))
@@ -130,10 +139,10 @@ func (m *Module) deleteValue(c *bot.Context, args []string) error {
 	}
 	field, vals := rules[idx].MatchValues()
 	if field == "" || vi < 0 || vi >= len(vals) {
-		return fmt.Errorf("这个匹配值已经不在了")
+		return c.Expired()
 	}
 	if len(vals) == 1 {
-		return fmt.Errorf("这是最后一个匹配值，删掉规则会匹配所有流量；要移除请删整条规则")
+		return c.Toast("这是最后一个匹配值，删掉规则会匹配所有流量；要移除请删整条规则")
 	}
 
 	removed := vals[vi]

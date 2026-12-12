@@ -28,6 +28,10 @@ type Bot struct {
 	interactions   map[int64]uint64
 	stash          *stash
 	keyboardKB     *telego.ReplyKeyboardMarkup
+	// inflight holds the button presses being handled, so a double tap on a
+	// slow button runs it once instead of racing a second copy against it.
+	inflightMu sync.Mutex
+	inflight   map[string]bool
 }
 
 func New(token string, allowedChatIDs []int64) (*Bot, error) {
@@ -54,6 +58,7 @@ func NewWithAPI(api *telego.Bot, allowedChatIDs []int64) *Bot {
 		prompts:        map[int64]pendingPrompt{},
 		interactions:   map[int64]uint64{},
 		stash:          newStash(),
+		inflight:       map[string]bool{},
 	}
 }
 
@@ -171,7 +176,26 @@ func (b *Bot) buildKeyboard() {
 	if len(row) > 0 {
 		rows = append(rows, row)
 	}
-	b.keyboardKB = tu.Keyboard(rows...).WithResizeKeyboard()
+	b.keyboardKB = tu.Keyboard(rows...).WithResizeKeyboard().WithIsPersistent().
+		WithInputFieldPlaceholder("选功能，或发域名 / IP / 客户端 / 订阅链接")
+}
+
+// menuKeyboard is the main menu as inline buttons, so the menu works even when
+// the persistent keyboard is folded away.
+func (b *Bot) menuKeyboard() *telego.InlineKeyboardMarkup {
+	var rows [][]telego.InlineKeyboardButton
+	var row []telego.InlineKeyboardButton
+	for _, m := range b.modules {
+		row = append(row, Button(m.Title(), CallbackData("core", "open", m.Name())))
+		if len(row) == 2 {
+			rows = append(rows, row)
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		rows = append(rows, row)
+	}
+	return Keyboard(rows...)
 }
 
 func (b *Bot) publishCommands(ctx context.Context) error {
@@ -189,7 +213,9 @@ func (b *Bot) publishCommands(ctx context.Context) error {
 }
 
 func (b *Bot) context(ctx context.Context, chatID int64, messageID int, module string) *Context {
-	return &Context{ctx: ctx, bot: b.api, b: b, ChatID: chatID, MessageID: messageID, Module: module, interaction: interactionNumber(ctx)}
+	// Every interaction tracks what it has put on screen; only a button press
+	// has an id to answer.
+	return &Context{ctx: ctx, bot: b.api, b: b, ChatID: chatID, MessageID: messageID, Module: module, interaction: interactionNumber(ctx), tap: &tapState{}}
 }
 
 func (b *Bot) onMessage(ctx context.Context, msg telego.Message) {
@@ -301,11 +327,12 @@ func (b *Bot) offerActions(ctx context.Context, chatID int64, text string) {
 	}
 	c := b.context(ctx, chatID, 0, "")
 	if len(rows) == 0 {
-		_ = c.Send("没认出这是什么。用下方键盘选一个功能，或 /start 看菜单。")
+		_ = c.Send(fmt.Sprintf("没认出 <code>%s</code> 是什么。\n\n可以直接发送域名、IP、客户端邮箱或订阅链接，或者从菜单选一个功能：",
+			escape(clip(text, 60))), b.menuKeyboard())
 		return
 	}
-	rows = append(rows, []telego.InlineKeyboardButton{Button("取消", "core:cancel")})
-	_ = c.Send(fmt.Sprintf("收到 <code>%s</code>，要做什么？", escape(text)), Keyboard(rows...))
+	rows = append(rows, []telego.InlineKeyboardButton{Button("✕ 取消", "core:cancel")})
+	_ = c.Send(fmt.Sprintf("收到 <code>%s</code>，要做什么？", escape(clip(text, 200))), Keyboard(rows...))
 }
 
 func (b *Bot) handleCommand(ctx context.Context, chatID int64, text string) {
@@ -314,8 +341,10 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, text string) {
 	name, _, _ = strings.Cut(name, "@")
 	c := b.context(ctx, chatID, 0, "")
 
-	if name == "start" || name == "help" {
-		_, err := b.api.SendMessage(ctx, tu.Message(tu.ID(chatID), b.menuText()).
+	if name == "start" || name == "help" || name == "menu" {
+		// Only a message can install the persistent keyboard, and a message
+		// carries one keyboard, so the inline menu stays behind "← 主菜单".
+		_, err := b.api.SendMessage(ctx, tu.Message(tu.ID(chatID), b.welcomeText()).
 			WithParseMode(telego.ModeHTML).WithReplyMarkup(b.keyboardKB))
 		if err != nil {
 			log.Printf("发送菜单失败: %v", err)
@@ -324,7 +353,7 @@ func (b *Bot) handleCommand(ctx context.Context, chatID int64, text string) {
 	}
 	cmd, ok := b.commands[name]
 	if !ok {
-		_ = c.Send("未知命令：/" + escape(name))
+		_ = c.Send("没有 /"+escape(name)+" 这个命令。可用的命令在输入框左侧的「菜单」里。", b.menuKeyboard())
 		return
 	}
 	c.Module = b.commandModules[name]
@@ -339,9 +368,22 @@ func (b *Bot) onCallback(ctx context.Context, q telego.CallbackQuery) {
 		log.Printf("拒绝来自未授权 chat %d / 用户 %d 的按钮", chatID, q.From.ID)
 		return
 	}
+	tap := &tapState{id: q.ID}
+	// Whatever happens below, the button stops spinning when handling ends.
+	defer b.answerTap(ctx, tap, "", false)
+
+	messageID := 0
+	if msg, ok := q.Message.(*telego.Message); ok {
+		messageID = msg.MessageID
+	}
+	key := fmt.Sprintf("%d:%d:%s", chatID, messageID, q.Data)
+	if !b.claim(key) {
+		b.answerTap(ctx, tap, "正在处理，请稍候…", false)
+		return
+	}
+	defer b.release(key)
+
 	ctx = b.beginInteraction(ctx, chatID)
-	// Answering clears the client-side spinner even when the work takes a while.
-	_ = b.api.AnswerCallbackQuery(ctx, &telego.AnswerCallbackQueryParams{CallbackQueryID: q.ID})
 	// Tapping any button abandons a typed question — otherwise cancelling out of
 	// a step leaves the prompt armed to eat the next unrelated message.
 	b.clearPrompt(chatID, interactionNumber(ctx))
@@ -350,15 +392,12 @@ func (b *Bot) onCallback(ctx context.Context, q telego.CallbackQuery) {
 	if len(parts) < 2 {
 		return
 	}
-	messageID := 0
-	if msg, ok := q.Message.(*telego.Message); ok {
-		messageID = msg.MessageID
-	}
 	if parts[0] == "core" {
 		c := b.context(ctx, chatID, messageID, "")
+		c.tap = tap
 		switch parts[1] {
 		case "cancel":
-			_ = c.Replace("已取消。")
+			_ = c.Delete("已取消。")
 		case "open":
 			if len(parts) > 2 {
 				if m, ok := b.byName[parts[2]]; ok {
@@ -369,7 +408,7 @@ func (b *Bot) onCallback(ctx context.Context, q telego.CallbackQuery) {
 				}
 			}
 		case "menu":
-			_ = c.Replace(b.menuText())
+			_ = c.Replace(b.menuText(), b.menuKeyboard())
 		}
 		return
 	}
@@ -378,6 +417,7 @@ func (b *Bot) onCallback(ctx context.Context, q telego.CallbackQuery) {
 		return
 	}
 	c := b.context(ctx, chatID, messageID, m.Name())
+	c.tap = tap
 	action, args := parts[1], parts[2:]
 	if action == "ref" {
 		var ref callbackRef
@@ -403,14 +443,50 @@ func (b *Bot) onCallback(ctx context.Context, q telego.CallbackQuery) {
 	}
 }
 
-func (b *Bot) menuText() string {
-	var sb strings.Builder
-	sb.WriteString("<b>x-ui 远程配置</b>\n\n")
-	for _, m := range b.modules {
-		sb.WriteString("• " + escape(m.Title()) + "\n")
+// answerTap answers a button press once. It reports whether this call
+// delivered the answer, so a notice Telegram refused — a query answered too
+// late, after a slow panel call — can still be shown another way.
+func (b *Bot) answerTap(ctx context.Context, tap *tapState, text string, alert bool) bool {
+	if tap == nil || tap.id == "" {
+		return false
 	}
-	sb.WriteString("\n用下方键盘进入，或直接发送域名/IP/邮箱。")
-	return sb.String()
+	tap.mu.Lock()
+	defer tap.mu.Unlock()
+	if tap.answered {
+		return false
+	}
+	tap.answered = true
+	params := &telego.AnswerCallbackQueryParams{CallbackQueryID: tap.id, Text: clip(text, toastLimit), ShowAlert: alert}
+	if err := b.api.AnswerCallbackQuery(ctx, params); err != nil {
+		log.Printf("应答按钮失败: %v", err)
+		return false
+	}
+	return true
+}
+
+func (b *Bot) claim(key string) bool {
+	b.inflightMu.Lock()
+	defer b.inflightMu.Unlock()
+	if b.inflight[key] {
+		return false
+	}
+	b.inflight[key] = true
+	return true
+}
+
+func (b *Bot) release(key string) {
+	b.inflightMu.Lock()
+	delete(b.inflight, key)
+	b.inflightMu.Unlock()
+}
+
+func (b *Bot) menuText() string {
+	return "<b>x-ui 远程配置</b>\n\n选一个功能。也可以直接发送域名、IP、客户端邮箱或订阅链接，我会列出能做的事。"
+}
+
+func (b *Bot) welcomeText() string {
+	return "<b>x-ui 远程配置</b>\n\n下方键盘随时可用：点功能进入。\n也可以直接发送域名、IP、客户端邮箱或订阅链接，我会列出能做的事。\n\n" +
+		"<i>路由和出站的改动先进暂存区，到「⚙️ 配置」统一提交；客户端、入站的改动立即生效。</i>"
 }
 
 func (b *Bot) setPrompt(chatID int64, generation uint64, p pendingPrompt) bool {

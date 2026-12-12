@@ -12,6 +12,7 @@ import (
 	"github.com/mymmrac/telego"
 
 	"github.com/sleepingF0x/xui-remote/internal/bot"
+	"github.com/sleepingF0x/xui-remote/internal/detect"
 	"github.com/sleepingF0x/xui-remote/internal/txn"
 	"github.com/sleepingF0x/xui-remote/internal/xraycfg"
 )
@@ -33,10 +34,24 @@ func (m *Module) Commands() []bot.Command {
 	}}
 }
 
-func (m *Module) Menu(c *bot.Context) error { return m.list(c, false) }
+func (m *Module) Menu(c *bot.Context) error { return m.list(c, true) }
+
+// MatchText offers to route a destination sent as plain text.
+func (m *Module) MatchText(input string) []bot.TextOffer {
+	r := detect.Classify(input)
+	if !r.IsHostLike() && r.Kind != detect.KindCIDR {
+		return nil
+	}
+	return []bot.TextOffer{{
+		Label:    "➕ 加入路由规则",
+		Callback: bot.CallbackData("route", "quick", r.Value),
+	}}
+}
 
 func (m *Module) Callback(c *bot.Context, action string, args []string) error {
-	if action != "list" && action != "clearfilter" {
+	// These start from fresh state; everything else acts on what a screen
+	// showed and must still match it.
+	if action != "list" && action != "clearfilter" && action != "quick" {
 		if err := m.txn.CheckVersion(c.Revision); err != nil {
 			return c.Expired()
 		}
@@ -50,7 +65,8 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 		return m.raw(c, atoi(args, 0))
 	case "filter":
 		c.Await("filter")
-		return c.Replace("发送出站名或域名片段筛选，发送 <code>-</code> 清除筛选：", bot.Keyboard(bot.InlineRow(c.ReturnButton("取消", "route:list"))))
+		return c.Replace("<b>🔍 筛选规则</b>\n\n发送出站名或域名片段，例如 <code>proxy</code> 或 <code>google</code>。",
+			bot.Keyboard(bot.InlineRow(c.ReturnButton("取消", "route:list"))))
 	case "view":
 		return m.view(c, atoi(args, 0))
 	case "del":
@@ -74,9 +90,13 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	case "down":
 		return m.move(c, atoi(args, 0), atoi(args, 0)+1)
 	case "new":
-		return m.pickTarget(c)
+		return m.pickTarget(c, draft{})
+	case "quick":
+		return m.quick(c, strings.Join(args, ":"))
 	case "nt":
 		return m.pickKind(c, args)
+	case "nmerge":
+		return m.merge(c, args)
 	case "nk":
 		return m.askValue(c, args)
 	case "npick":
@@ -150,14 +170,13 @@ func (m *Module) render(c *bot.Context, page int, filter string, replace bool) e
 	}
 	if n := m.txn.PendingCount(); n > 0 {
 		sb.WriteString(fmt.Sprintf(
-			"\n✏️ <b>%d 项改动尚未提交</b>，标 ✏️ 的规则是草稿，还没生效。\n"+
-				"<i>路由测试打的是线上配置，这两处会对不上，直到提交。</i>\n", n))
+			"\n✏️ <b>%d 项改动未提交</b>：标 ✏️ 的是草稿，到「⚙️ 配置」提交后才生效。\n", n))
 	}
 	if pages > 1 {
 		sb.WriteString(fmt.Sprintf("\n第 %d / %d 页\n", page+1, pages))
 	}
 	if len(shown) > 0 {
-		sb.WriteString("\n<i>点击规则查看详情</i>")
+		sb.WriteString("\n<i>点规则查看和修改。🔒 是基础设施规则。</i>")
 	}
 
 	token := c.Stash(filter)
@@ -252,11 +271,11 @@ func (m *Module) listKeyboard(c *bot.Context, page, pages int, filter string) *t
 	rows = append(rows, []telego.InlineKeyboardButton{
 		bot.Button("+ 新增规则", c.CallbackData("new")),
 		bot.Button(filterLabel, c.CallbackData(filterAction)),
-	}, bot.InlineRow(bot.Home()))
-	if m.txn.PendingCount() > 0 {
-		rows = append(rows, bot.InlineRow(bot.Button("查看待提交改动", "config:diff")))
+	})
+	if n := m.txn.PendingCount(); n > 0 {
+		rows = append(rows, bot.InlineRow(bot.Button(fmt.Sprintf("⚙️ 提交改动（%d 项）", n), "config:diff")))
 	}
-	return bot.Keyboard(rows...)
+	return bot.Keyboard(append(rows, bot.InlineRow(bot.Home()))...)
 }
 
 func send(c *bot.Context, replace bool, text string, kb *telego.InlineKeyboardMarkup) error {
@@ -267,39 +286,59 @@ func send(c *bot.Context, replace bool, text string, kb *telego.InlineKeyboardMa
 }
 
 func (m *Module) view(c *bot.Context, idx int) error {
+	return m.viewWithNote(c, idx, "")
+}
+
+// viewWithNote shows one rule, with the outcome of the last edit on top.
+func (m *Module) viewWithNote(c *bot.Context, idx int, note string) error {
 	rules, err := m.rules()
 	if err != nil {
 		return err
 	}
 	if idx < 0 || idx >= len(rules) {
-		return fmt.Errorf("规则 %d 不存在", idx+1)
+		return c.Expired()
 	}
 	r := rules[idx]
-	status := "线上配置"
-	if m.txn.PendingCount() > 0 {
-		status = "草稿 · 尚未提交，路由测试仍使用线上配置"
+	floor := xraycfg.SafeFloor(rules)
+	var sb strings.Builder
+	if note != "" {
+		sb.WriteString(note + "\n\n")
 	}
-	body := fmt.Sprintf("<b>规则 %d / %d</b>\n%s\n\n<b>目标</b>  %s\n<b>匹配条件</b>\n%s",
-		idx+1, len(rules), status, bot.Escape(r.Target()), ruleConditions(r))
+	sb.WriteString(fmt.Sprintf("<b>规则 %d / %d</b>", idx+1, len(rules)))
+	if m.pendingRules(rules)[idx] {
+		sb.WriteString("  ✏️ <i>草稿，未提交</i>")
+	} else if m.txn.PendingCount() == 0 {
+		sb.WriteString("  <i>线上配置</i>")
+	}
+	sb.WriteString(fmt.Sprintf("\n\n<b>出站</b>：%s\n<b>匹配条件</b>\n%s", bot.Escape(r.Target()), ruleConditions(r)))
 	if r.IsCatchAll() {
-		body += "\n⚠️ 匹配所有流量，后面的规则不会生效。"
+		sb.WriteString("\n⚠️ 匹配所有流量，排在它后面的规则不会生效。")
+	}
+	infra := idx < floor
+	if infra {
+		sb.WriteString("\n🔒 <i>基础设施规则（api 路由、私有地址封锁等），位置不能动。</i>")
 	}
 
 	i := strconv.Itoa(idx)
-	kb := bot.Keyboard(
-		bot.InlineRow(
+	var rows [][]telego.InlineKeyboardButton
+	if !infra {
+		rows = append(rows, bot.InlineRow(
 			bot.Button("↑ 上移", c.CallbackData("up", i)),
 			bot.Button("↓ 下移", c.CallbackData("down", i)),
 			bot.Button("移到…", c.CallbackData("moveto", i)),
-		),
-		bot.InlineRow(
-			bot.Button("改出站", c.CallbackData("chg", i)),
-			bot.Button("改匹配值", c.CallbackData("vals", i)),
-		),
-		bot.InlineRow(bot.Button("原始 JSON", c.CallbackData("json", i)), bot.Button("删除", c.CallbackData("del", i))),
-		bot.InlineRow(c.ReturnButton("← 返回列表", "route:list")),
-	)
-	return c.Replace(body, kb)
+		))
+	}
+	edit := []telego.InlineKeyboardButton{bot.Button("改出站", c.CallbackData("chg", i))}
+	if field, _ := r.MatchValues(); field != "" {
+		edit = append(edit, bot.Button("改匹配值", c.CallbackData("vals", i)))
+	}
+	rows = append(rows, edit,
+		bot.InlineRow(bot.Button("原始 JSON", c.CallbackData("json", i)), bot.Button("🗑 删除", c.CallbackData("del", i))))
+	if m.txn.PendingCount() > 0 {
+		rows = append(rows, bot.InlineRow(bot.Button("⚙️ 去提交", "config:diff")))
+	}
+	rows = append(rows, bot.InlineRow(c.ReturnButton("← 返回列表", "route:list")))
+	return c.Replace(sb.String(), bot.Keyboard(rows...))
 }
 
 func (m *Module) confirmDelete(c *bot.Context, idx int) error {
@@ -312,9 +351,9 @@ func (m *Module) confirmDelete(c *bot.Context, idx int) error {
 	}
 	r := rules[idx]
 	return c.Replace(
-		fmt.Sprintf("删除规则 %d？\n\n%s → <b>%s</b>", idx+1, bot.Escape(r.Summary()), bot.Escape(r.Target())),
+		fmt.Sprintf("删除规则 %d？\n\n%s → <b>%s</b>\n\n<i>删除先进暂存区，提交前都可以丢弃。</i>", idx+1, bot.Escape(r.Summary()), bot.Escape(r.Target())),
 		bot.Keyboard(
-			bot.InlineRow(bot.Button("确认删除", c.CallbackData("delgo", strconv.Itoa(idx)))),
+			bot.InlineRow(bot.Button("🗑 确认删除", c.CallbackData("delgo", strconv.Itoa(idx)))),
 			bot.InlineRow(bot.Button("取消", c.CallbackData("view", strconv.Itoa(idx)))),
 		))
 }
@@ -347,31 +386,34 @@ func (m *Module) deleteRule(c *bot.Context, idx int) error {
 	return m.staged(c, summary)
 }
 
+// move stages a reorder and stays on the moved rule, so pressing ↑ a few times
+// in a row walks it up step by step.
 func (m *Module) move(c *bot.Context, from, to int) error {
 	current, err := m.rules()
 	if err != nil {
 		return err
 	}
+	if from < 0 || from >= len(current) {
+		return c.Expired()
+	}
 	// Moving a business rule above the infrastructure prefix can swallow the
 	// api inbound's own traffic, which takes the panel's gRPC API down.
-	if floor := xraycfg.SafeFloor(current); to < floor && from >= floor {
-		return c.Replace(
-			fmt.Sprintf("不能再往上了。\n\n<i>前 %d 条是基础设施规则，顺序承重 —— "+
-				"业务规则排到它们上面会吃掉 api 入站的流量，面板的统计和路由测试都会失效。</i>", floor),
-			bot.Keyboard(bot.InlineRow(c.ReturnButton("← 返回列表", "route:list"))))
-	}
-	if to < 0 {
-		return c.Replace("已经是第一条了。", bot.Keyboard(
-			bot.InlineRow(c.ReturnButton("← 返回列表", "route:list"))))
+	floor := xraycfg.SafeFloor(current)
+	switch {
+	case from < floor:
+		return c.Toast("🔒 基础设施规则的位置不能动")
+	case to < floor && floor > 0:
+		return c.Toast(fmt.Sprintf("已经到顶了：前 %d 条是基础设施规则，不能排到它们前面", floor))
+	case to < 0:
+		return c.Toast("已经是第一条了")
+	case to >= len(current):
+		return c.Toast("已经是最后一条了")
 	}
 	summary := fmt.Sprintf("规则 %d 移到第 %d 位", from+1, to+1)
 	err = m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
 		rules, err := xraycfg.Rules(tpl)
 		if err != nil {
 			return err
-		}
-		if to >= len(rules) {
-			return fmt.Errorf("已经是最后一条了")
 		}
 		next, err := xraycfg.Move(rules, from, to)
 		if err != nil {
@@ -383,10 +425,13 @@ func (m *Module) move(c *bot.Context, from, to int) error {
 	if err != nil {
 		return err
 	}
-	if c.ReturnTo != "" {
-		return m.listPage(c, strings.Split(c.ReturnTo, ":")[2:], true)
+	view, err := m.txn.View()
+	if err != nil {
+		return err
 	}
-	return m.list(c, true)
+	// The draft moved on; the buttons below must carry its new version.
+	c.Revision = view.Version
+	return m.viewWithNote(c, to, fmt.Sprintf("✅ 已移到第 %d 位（已暂存）", to+1))
 }
 
 func (m *Module) rules() ([]xraycfg.Rule, error) {
@@ -398,10 +443,11 @@ func (m *Module) rules() ([]xraycfg.Rule, error) {
 }
 
 func (m *Module) staged(c *bot.Context, summary string) error {
-	return c.Replace("✅ 已暂存："+bot.Escape(summary)+"\n\n<i>还未生效，到「⚙️ 配置」提交。</i>",
+	n := m.txn.PendingCount()
+	return c.Replace(fmt.Sprintf("✅ <b>已暂存</b>：%s\n\n<i>暂存区共 %d 项改动，提交后才生效。可以继续改，最后一起提交，只重启一次 Xray。</i>", bot.Escape(summary), n),
 		bot.Keyboard(
-			bot.InlineRow(bot.Button("查看暂存区", "config:diff")),
-			bot.InlineRow(c.ReturnButton("← 返回列表", "route:list")),
+			bot.InlineRow(bot.Button("⚙️ 去提交", "config:diff")),
+			bot.InlineRow(c.ReturnButton("← 继续改规则", "route:list")),
 		))
 }
 
@@ -420,14 +466,40 @@ func ruleConditions(r xraycfg.Rule) string {
 		if label == "" {
 			label = k
 		}
-		value := strings.ReplaceAll(xraycfg.RawJSON(r.Raw[k]), "\n", " ")
-		sb.WriteString(bot.Escape(label) + ": " + bot.Code(truncateText(value, 240)) + "\n")
+		sb.WriteString(bot.Escape(label) + "：" + conditionValue(r.Raw[k]) + "\n")
 	}
 	if len(keys) == 0 {
 		return "全部流量"
 	}
 	return sb.String()
 }
+
+// conditionValue renders a matcher for reading: a list as its items, anything
+// else as compact JSON.
+func conditionValue(v any) string {
+	if list, ok := v.([]any); ok {
+		items := make([]string, 0, len(list))
+		for _, item := range list {
+			s, isString := item.(string)
+			if !isString {
+				items = nil
+				break
+			}
+			items = append(items, s)
+		}
+		if items != nil {
+			const shown = 12
+			text := truncateText(strings.Join(items[:min(len(items), shown)], ", "), 240)
+			if len(items) > shown {
+				return bot.Code(text) + fmt.Sprintf(" 等 %d 个", len(items))
+			}
+			return bot.Code(text)
+		}
+	}
+	value := strings.Join(strings.Fields(xraycfg.RawJSON(v)), " ")
+	return bot.Code(truncateText(value, 240))
+}
+
 func (m *Module) raw(c *bot.Context, idx int) error {
 	rules, err := m.rules()
 	if err != nil {

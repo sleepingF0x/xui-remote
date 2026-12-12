@@ -52,7 +52,13 @@ cp config.example.yaml config.yaml
 ./xui-remote -config config.yaml
 ```
 
-在 Telegram 中向 Bot 发送 `/start`，通过菜单操作。平时也可以直接发送域名或 IP，选择路由测试等操作。
+在 Telegram 中向 Bot 发送 `/start`，通过下方键盘或「← 主菜单」里的按钮操作。平时也可以直接发送内容，Bot 会列出能做的事：
+
+- 域名、IP 或网址：测试走哪个出站，或加入路由规则。选好出站后，可以并入指向同一出站的已有规则，也可以新建一条。
+- 客户端邮箱：查看这个客户端。
+- 订阅链接：添加为出站订阅。
+
+按钮操作出错时会弹窗说明原因，当前界面保持不变，可以直接重试。
 
 长期运行可参考 [systemd 服务文件](xui-remote.service)，按其中的路径放置程序和配置，并创建对应的服务用户。习惯用 Docker 的用户可使用仓库中的 [Compose 配置](docker-compose.yml)，镜像为 `ghcr.io/sleepingf0x/xui-remote`。`./xui-remote -version` 显示当前版本。
 

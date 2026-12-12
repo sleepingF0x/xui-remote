@@ -77,11 +77,11 @@ func TestSlimExpiryReadsAsTimeLeft(t *testing.T) {
 
 func TestSlimTrafficDistinguishesUnlimited(t *testing.T) {
 	withCap := panel.ClientSlim{TotalGB: 1 << 30, Traffic: &panel.ClientTraffic{Up: 1 << 29, Down: 0}}
-	if got := slimTraffic(withCap); got != "512.00 MB / 1.00 GB" {
+	if got := slimTraffic(withCap); got != "512.0 MB / 1.0 GB" {
 		t.Fatalf("capped = %q", got)
 	}
 	uncapped := panel.ClientSlim{Traffic: &panel.ClientTraffic{Up: 1 << 20}}
-	if got := slimTraffic(uncapped); got != "1.00 MB / 不限" {
+	if got := slimTraffic(uncapped); got != "1.0 MB / 不限" {
 		t.Fatalf("uncapped = %q", got)
 	}
 	// A client the panel reported no counters for must not panic.

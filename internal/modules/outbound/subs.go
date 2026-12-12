@@ -29,12 +29,11 @@ func (m *Module) Prompt(c *bot.Context, key, text string) error {
 		return nil
 	}
 	rawURL := strings.TrimSpace(text)
-	if !strings.HasPrefix(rawURL, "http") {
-		return fmt.Errorf("这不像一个订阅链接")
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		c.Await("suburl")
+		return fmt.Errorf("订阅链接要以 http:// 或 https:// 开头，请重新发送")
 	}
-	if err := c.Send("正在拉取并解析…"); err != nil {
-		return err
-	}
+	_ = c.Progress("正在拉取并解析订阅…")
 	obs, err := m.panel.PreviewOutboundSub(rawURL)
 	if err != nil {
 		return fmt.Errorf("解析失败: %w", err)
@@ -44,27 +43,29 @@ func (m *Module) Prompt(c *bot.Context, key, text string) error {
 	}
 
 	token := c.Stash(rawURL)
-	body := fmt.Sprintf("解析到 <b>%d</b> 个节点。\n\n保存为订阅后，面板会定期自动刷新。", len(obs))
-	return c.Send(body, bot.Keyboard(
+	body := fmt.Sprintf("<b>📥 添加出站订阅</b>\n\n%s\n\n解析到 <b>%d</b> 个节点。保存后面板会定期自动刷新。",
+		bot.Code(truncate(rawURL, 80)), len(obs))
+	return c.Replace(body, bot.Keyboard(
 		bot.InlineRow(bot.Button(fmt.Sprintf("确认添加 (%d 个节点)", len(obs)), c.CallbackData("subadd", token))),
-		bot.InlineRow(bot.BackTo(c, "返回订阅列表", "subs")),
+		bot.InlineRow(bot.BackTo(c, "取消", "subs")),
 	))
 }
 
 func (m *Module) askSubURL(c *bot.Context) error {
 	c.Await("suburl")
-	return c.Send("发送订阅链接（机场订阅 URL）：",
-		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "返回订阅列表", "subs"))))
+	return c.Replace("<b>📥 添加出站订阅</b>\n\n发送订阅链接（以 https:// 开头）：",
+		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "取消", "subs"))))
 }
 
 func (m *Module) addSub(c *bot.Context, args []string) error {
 	if len(args) == 0 {
-		return nil
+		return c.Expired()
 	}
 	rawURL, ok := c.Unstash(args[0])
 	if !ok {
-		return c.Replace("这个按钮已过期，请重新发送链接。")
+		return c.Expired()
 	}
+	_ = c.Progress("正在添加并首次拉取…")
 	sub, err := m.panel.CreateOutboundSub(defaultRemark(rawURL), rawURL, "")
 	if err != nil {
 		return fmt.Errorf("添加失败: %w", err)
@@ -108,14 +109,18 @@ func (m *Module) listSubs(c *bot.Context, replace bool) error {
 			bot.Button("删除", c.CallbackData("subdel", id)),
 		})
 	}
+	if len(subs) > 0 {
+		sb.WriteString("\n<i>🔄 立即刷新节点；刷新、启停、删除后要重启 Xray 才生效。</i>")
+	}
 	rows = append(rows,
 		bot.InlineRow(bot.Button("+ 添加订阅", c.CallbackData("subnew"))),
-		bot.InlineRow(bot.Button("← 返回", c.CallbackData("menu"))),
+		bot.InlineRow(bot.Button("← 返回出站", c.CallbackData("menu"))),
 	)
 	return send(c, replace, sb.String(), bot.Keyboard(rows...))
 }
 
 func (m *Module) refreshSub(c *bot.Context, id int) error {
+	_ = c.Progress("正在刷新订阅…")
 	obs, err := m.panel.RefreshOutboundSub(id)
 	if err != nil {
 		return fmt.Errorf("刷新失败: %w", err)
@@ -140,15 +145,28 @@ func (m *Module) toggleSub(c *bot.Context, id int) error {
 		if err := m.panel.SetOutboundSubEnabled(s, !s.Enabled); err != nil {
 			return fmt.Errorf("切换失败: %w", err)
 		}
+		if s.Enabled {
+			_ = c.Toast("⏸ 已停用，重启 Xray 后生效")
+		} else {
+			_ = c.Toast("✅ 已启用，重启 Xray 后生效")
+		}
 		return m.listSubs(c, true)
 	}
-	return fmt.Errorf("订阅 %d 不存在", id)
+	return c.Expired()
 }
 
 func (m *Module) confirmDeleteSub(c *bot.Context, id int) error {
-	return c.Replace("确认删除这个订阅？它带来的所有节点都会消失。",
+	name := "这个订阅"
+	if subs, err := m.panel.ListOutboundSubs(); err == nil {
+		for _, s := range subs {
+			if s.Id == id {
+				name = "订阅 <b>" + bot.Escape(s.Remark) + "</b>"
+			}
+		}
+	}
+	return c.Replace("确认删除"+name+"？它带来的节点会在下次重启 Xray 后消失，引用这些节点的规则会失效。",
 		bot.Keyboard(
-			bot.InlineRow(bot.Button("确认删除", c.CallbackData("subdelgo", strconv.Itoa(id)))),
+			bot.InlineRow(bot.Button("🗑 确认删除", c.CallbackData("subdelgo", strconv.Itoa(id)))),
 			bot.InlineRow(bot.Button("取消", c.CallbackData("subs"))),
 		))
 }

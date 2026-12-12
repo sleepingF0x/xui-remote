@@ -265,3 +265,7 @@ func (m *Manager) ExpireDue(now time.Time) (*Expiry, error) {
 	m.epoch.Add(1)
 	return out, nil
 }
+
+// ConfirmWindow is how long an applied change waits to be kept; zero when
+// changes are final as soon as they apply.
+func (m *Manager) ConfirmWindow() time.Duration { return m.confirmWindow }

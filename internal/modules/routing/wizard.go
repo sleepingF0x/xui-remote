@@ -3,12 +3,16 @@ package routing
 import (
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 
 	"github.com/mymmrac/telego"
 
 	"github.com/sleepingF0x/xui-remote/internal/bot"
+	"github.com/sleepingF0x/xui-remote/internal/detect"
 	"github.com/sleepingF0x/xui-remote/internal/xraycfg"
 )
 
@@ -32,20 +36,49 @@ func decodeDraft(s string) (draft, error) {
 	return d, err
 }
 
-func (m *Module) pickTarget(c *bot.Context) error {
+func (d draft) target() xraycfg.Target { return xraycfg.Target{Tag: d.Target, Balancer: d.Balancer} }
+
+// header names the wizard step and what the rule holds so far.
+func (d draft) header(step string) string {
+	var sb strings.Builder
+	sb.WriteString("<b>新增路由规则</b>")
+	if step != "" {
+		sb.WriteString(" · " + step)
+	}
+	sb.WriteString("\n")
+	if len(d.Values) > 0 {
+		sb.WriteString("\n匹配：" + bot.Escape(previewValues(d.Values)))
+	}
+	if d.Target != "" {
+		sb.WriteString("\n出站：<b>" + bot.Escape(d.target().Label()) + "</b>")
+	}
+	return sb.String()
+}
+
+func previewValues(values []string) string {
+	if len(values) <= 4 {
+		return strings.Join(values, ", ")
+	}
+	return strings.Join(values[:4], ", ") + fmt.Sprintf(" 等 %d 个", len(values))
+}
+
+// pickTarget asks where the traffic goes. A draft that already carries its
+// values, from a domain sent as plain text, goes straight to placement next.
+func (m *Module) pickTarget(c *bot.Context, d draft) error {
 	tpl, err := m.txn.Inspect()
 	if err != nil {
 		return err
 	}
 	targets := xraycfg.TargetChoices(tpl)
 	if len(targets) == 0 {
-		return fmt.Errorf("配置里没有任何出站，先去面板加一个")
+		return fmt.Errorf("配置里没有任何出站，先到网页面板添加一个")
 	}
 	var rows [][]telego.InlineKeyboardButton
 	var row []telego.InlineKeyboardButton
 	for _, tag := range targets {
-		token := c.Stash(draft{Target: tag.Tag, Balancer: tag.Balancer}.encode())
-		row = append(row, bot.Button(tag.Label(), c.CallbackData("nt", token)))
+		next := d
+		next.Target, next.Balancer = tag.Tag, tag.Balancer
+		row = append(row, bot.Button(tag.Label(), c.CallbackData("nt", c.Stash(next.encode()))))
 		if len(row) == 2 {
 			rows = append(rows, row)
 			row = nil
@@ -54,73 +87,92 @@ func (m *Module) pickTarget(c *bot.Context) error {
 	if len(row) > 0 {
 		rows = append(rows, row)
 	}
-	rows = append(rows, bot.InlineRow(bot.BackTo(c, "返回列表", "list")))
-	return c.Replace("<b>新增规则 1/3</b>\n\n流量指向哪个出站？", bot.Keyboard(rows...))
+	rows = append(rows, bot.InlineRow(bot.BackTo(c, "取消", "list")))
+	step := "1/3"
+	if len(d.Values) > 0 {
+		step = ""
+	}
+	return c.Replace(d.header(step)+"\n流量走哪个出站？", bot.Keyboard(rows...))
 }
 
-func (m *Module) pickKind(c *bot.Context, args []string) error {
-	if len(args) == 0 {
-		return nil
-	}
-	raw, ok := c.Unstash(args[0])
-	if !ok {
-		return c.Replace("这个按钮已过期，请重新开始。")
-	}
-	d, err := decodeDraft(raw)
+// quick starts a rule from a destination sent as plain text.
+func (m *Module) quick(c *bot.Context, value string) error {
+	view, err := m.txn.View()
 	if err != nil {
 		return err
 	}
-	return c.Replace(
-		fmt.Sprintf("<b>新增规则 2/3</b>\n\n出站：<b>%s</b>\n按什么匹配？", bot.Escape((xraycfg.Target{Tag: d.Target, Balancer: d.Balancer}).Label())),
+	c.Revision = view.Version
+	kind := "domain"
+	switch detect.Classify(value).Kind {
+	case detect.KindIP, detect.KindCIDR:
+		kind = "ip"
+	}
+	values := normalizeValues(kind, value)
+	if len(values) == 0 || len(invalidValues(kind, values)) > 0 {
+		return fmt.Errorf("“%s” 不能用作路由匹配值", value)
+	}
+	return m.pickTarget(c, draft{Kind: kind, Values: values})
+}
+
+func (m *Module) loadDraft(c *bot.Context, args []string) (draft, bool) {
+	if len(args) == 0 {
+		return draft{}, false
+	}
+	raw, ok := c.Unstash(args[0])
+	if !ok {
+		return draft{}, false
+	}
+	d, err := decodeDraft(raw)
+	return d, err == nil
+}
+
+func (m *Module) pickKind(c *bot.Context, args []string) error {
+	d, ok := m.loadDraft(c, args)
+	if !ok {
+		return c.Expired()
+	}
+	if len(d.Values) > 0 {
+		return m.preview(c, d)
+	}
+	return c.Replace(d.header("2/3")+"\n按什么匹配？",
 		bot.Keyboard(
 			bot.InlineRow(
 				bot.Button("域名 / 分类", c.CallbackData("nk", args[0], "domain")),
 				bot.Button("IP / 网段", c.CallbackData("nk", args[0], "ip")),
 			),
-			bot.InlineRow(bot.BackTo(c, "返回列表", "list")),
+			bot.InlineRow(bot.BackTo(c, "取消", "list")),
 		))
 }
 
 func (m *Module) askValue(c *bot.Context, args []string) error {
 	if len(args) < 2 {
-		return nil
+		return c.Expired()
 	}
-	raw, ok := c.Unstash(args[0])
+	d, ok := m.loadDraft(c, args)
 	if !ok {
-		return c.Replace("这个按钮已过期，请重新开始。")
-	}
-	d, err := decodeDraft(raw)
-	if err != nil {
-		return err
+		return c.Expired()
 	}
 	d.Kind = args[1]
 	c.AwaitWith("value", d.encode())
 
-	hint := "发送域名或分类，多个用空格或换行分隔：\n\n" +
-		"<code>predict.fun</code>  后缀匹配，含子域名\n" +
-		"<code>full:a.b.com</code>  精确匹配\n" +
-		"<code>keyword:ads</code>  关键字\n" +
-		"<code>geosite:cn</code>  官方分类\n" +
+	hint := "发送域名，多个用空格、逗号或换行分隔：\n\n" +
+		"<code>example.com</code>  含所有子域名\n" +
+		"<code>full:a.example.com</code>  只匹配这一个\n" +
+		"<code>keyword:ads</code>  包含关键字\n" +
+		"<code>geosite:netflix</code>  官方分类\n" +
 		"<code>ext:custom.dat:CRYPTO</code>  自定义分类"
 	if d.Kind == "ip" {
-		hint = "发送 IP、网段或 geoip 分类，多个用空格或换行分隔：\n\n" +
+		hint = "发送 IP、网段或分类，多个用空格、逗号或换行分隔：\n\n" +
 			"<code>1.1.1.1</code>\n<code>10.0.0.0/8</code>\n<code>geoip:cn</code>"
 	}
-	return c.Replace("<b>新增规则 3/3</b>\n\n"+hint,
-		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "返回列表", "list"))))
+	return c.Replace(d.header("3/3")+"\n"+hint,
+		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "取消", "list"))))
 }
 
 func (m *Module) askPosition(c *bot.Context, args []string) error {
-	if len(args) == 0 {
-		return nil
-	}
-	raw, ok := c.Unstash(args[0])
+	d, ok := m.loadDraft(c, args)
 	if !ok {
-		return c.Replace("这个按钮已过期，请重新开始。")
-	}
-	d, err := decodeDraft(raw)
-	if err != nil {
-		return err
+		return c.Expired()
 	}
 	rules, err := m.rules()
 	if err != nil {
@@ -128,7 +180,136 @@ func (m *Module) askPosition(c *bot.Context, args []string) error {
 	}
 	c.AwaitWith("position", d.encode())
 	return c.Replace(positionPrompt(rules, d),
-		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "返回列表", "list"))))
+		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "取消", "list"))))
+}
+
+// mergeCandidates are rules the new values could simply join: same target,
+// same kind of matcher, and no other condition that would narrow them.
+func mergeCandidates(rules []xraycfg.Rule, d draft) []xraycfg.Rule {
+	floor := xraycfg.SafeFloor(rules)
+	var out []xraycfg.Rule
+	for _, r := range rules {
+		if r.Index < floor || r.Disabled() || !d.target().Matches(r) {
+			continue
+		}
+		field, _ := r.MatchValues()
+		if field != d.Kind || !plainRule(r, field) {
+			continue
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+// plainRule reports a rule that matches on field alone.
+func plainRule(r xraycfg.Rule, field string) bool {
+	for k := range r.Raw {
+		switch k {
+		case field, "type", "outboundTag", "balancerTag", "ruleTag", "enabled", "comment":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// preview is the last step: where the new values go. Joining an existing rule
+// that already sends traffic to the same place is offered first, because it
+// is what keeps a rule list short.
+func (m *Module) preview(c *bot.Context, d draft) error {
+	rules, err := m.rules()
+	if err != nil {
+		return err
+	}
+	suggested := xraycfg.SuggestPosition(rules)
+	floor := xraycfg.SafeFloor(rules)
+	token := c.Stash(d.encode())
+
+	var body strings.Builder
+	body.WriteString(d.header(""))
+	var rows [][]telego.InlineKeyboardButton
+	var already []string
+	for _, r := range mergeCandidates(rules, d) {
+		_, existing := r.MatchValues()
+		if len(dedupe(existing, d.Values)) == 0 {
+			already = append(already, strconv.Itoa(r.Index+1))
+			continue
+		}
+		if len(rows) < 3 {
+			rows = append(rows, bot.InlineRow(bot.Button(
+				fmt.Sprintf("并入第 %d 条（%s）", r.Index+1, truncateText(r.Summary(), 24)),
+				c.CallbackData("nmerge", token, strconv.Itoa(r.Index)))))
+		}
+	}
+	if len(already) > 0 {
+		body.WriteString(fmt.Sprintf("\n\nℹ️ 第 %s 条已经包含这些值，并指向同一出站。", strings.Join(already, "、")))
+	}
+	body.WriteString("\n\n放在哪里？")
+	if len(rows) > 0 {
+		body.WriteString("可以并入已有的同出站规则，或新建一条。")
+	}
+	if floor > 0 {
+		body.WriteString(fmt.Sprintf("\n<i>前 %d 条是基础设施规则，新规则只能排在它们后面。</i>", floor))
+	}
+
+	suggestLabel := fmt.Sprintf("新建在第 %d 位（推荐）", suggested+1)
+	if suggested < len(rules) {
+		suggestLabel = fmt.Sprintf("新建在第 %d 位（兜底规则之前）", suggested+1)
+	}
+	rows = append(rows,
+		bot.InlineRow(bot.Button(suggestLabel, c.CallbackData("np", token, strconv.Itoa(suggested)))),
+		bot.InlineRow(
+			bot.Button(fmt.Sprintf("最前（第 %d 位）", floor+1), c.CallbackData("np", token, strconv.Itoa(floor))),
+			bot.Button("末尾", c.CallbackData("np", token, strconv.Itoa(len(rules)))),
+		),
+		bot.InlineRow(bot.Button("指定序号…", c.CallbackData("npick", token))),
+		bot.InlineRow(bot.BackTo(c, "取消", "list")),
+	)
+	return c.Replace(body.String(), bot.Keyboard(rows...))
+}
+
+// merge adds the draft's values to an existing rule instead of a new one.
+func (m *Module) merge(c *bot.Context, args []string) error {
+	d, ok := m.loadDraft(c, args)
+	if !ok || len(args) < 2 {
+		return c.Expired()
+	}
+	idx, err := strconv.Atoi(args[1])
+	if err != nil {
+		return c.Expired()
+	}
+	rules, err := m.rules()
+	if err != nil {
+		return err
+	}
+	if idx < 0 || idx >= len(rules) {
+		return c.Expired()
+	}
+	field, existing := rules[idx].MatchValues()
+	if field != d.Kind || !d.target().Matches(rules[idx]) {
+		return c.Expired()
+	}
+	added := dedupe(existing, d.Values)
+	if len(added) == 0 {
+		return c.Toast("这些值已经都在这条规则里了")
+	}
+	summary := fmt.Sprintf("规则 %d 添加 %s: %s", idx+1, field, strings.Join(added, ", "))
+	err = m.txn.EditAt(c.Revision, "routing", summary, func(tpl map[string]any) error {
+		staged, err := xraycfg.Rules(tpl)
+		if err != nil {
+			return err
+		}
+		if idx >= len(staged) {
+			return fmt.Errorf("规则 %d 不存在", idx+1)
+		}
+		staged[idx].Raw[field] = toAny(append(append([]string{}, existing...), added...))
+		xraycfg.SetRules(tpl, staged)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	return m.staged(c, summary)
 }
 
 // positionPrompt renders the current ordering with the infrastructure prefix
@@ -137,7 +318,7 @@ func positionPrompt(rules []xraycfg.Rule, d draft) string {
 	floor := xraycfg.SafeFloor(rules)
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("<b>插到第几位？</b>\n\n新规则：%s → <b>%s</b>\n\n<b>当前规则</b>\n",
-		bot.Escape(strings.Join(d.Values, ", ")), bot.Escape((xraycfg.Target{Tag: d.Target, Balancer: d.Balancer}).Label())))
+		bot.Escape(previewValues(d.Values)), bot.Escape(d.target().Label())))
 	for _, r := range rules {
 		mark := " "
 		if r.Index < floor {
@@ -182,43 +363,21 @@ func (m *Module) PromptWith(c *bot.Context, key, payload, text string) error {
 	}
 	d, err := decodeDraft(payload)
 	if err != nil {
-		return err
+		return c.Expired()
 	}
 	values := normalizeValues(d.Kind, text)
 	if len(values) == 0 {
-		return fmt.Errorf("没解析出有效的匹配值")
+		c.AwaitWith("value", payload)
+		return fmt.Errorf("没读到匹配值，请重新发送")
+	}
+	if bad := invalidValues(d.Kind, values); len(bad) > 0 {
+		c.AwaitWith("value", payload)
+		return c.Send(fmt.Sprintf("⚠️ 这些值用不了：%s\n\n%s。请改好后重新发送全部值：",
+			bot.Escape(strings.Join(bad, ", ")), valueHint(d.Kind)),
+			bot.Keyboard(bot.InlineRow(bot.BackTo(c, "取消", "list"))))
 	}
 	d.Values = values
-
-	rules, err := m.rules()
-	if err != nil {
-		return err
-	}
-	suggested := xraycfg.SuggestPosition(rules)
-	floor := xraycfg.SafeFloor(rules)
-	token := c.Stash(d.encode())
-
-	var body strings.Builder
-	body.WriteString(fmt.Sprintf("<b>规则预览</b>\n\n%s: %s\n→ <b>%s</b>\n\n插到第几位？",
-		d.Kind, bot.Escape(strings.Join(values, ", ")), bot.Escape((xraycfg.Target{Tag: d.Target, Balancer: d.Balancer}).Label())))
-	if floor > 0 {
-		body.WriteString(fmt.Sprintf("\n\n<i>前 %d 条是基础设施规则（api 路由、私有地址与协议封锁），"+
-			"顺序承重，不能插到它们上面。</i>", floor))
-	}
-
-	suggestLabel := fmt.Sprintf("推荐：第 %d 位", suggested+1)
-	if suggested < len(rules) {
-		suggestLabel += "（catch-all 之前）"
-	}
-	return c.Send(body.String(), bot.Keyboard(
-		bot.InlineRow(bot.Button(suggestLabel, c.CallbackData("np", token, strconv.Itoa(suggested)))),
-		bot.InlineRow(
-			bot.Button(fmt.Sprintf("最前（第 %d 位）", floor+1), c.CallbackData("np", token, strconv.Itoa(floor))),
-			bot.Button("末尾", c.CallbackData("np", token, strconv.Itoa(len(rules)))),
-		),
-		bot.InlineRow(bot.Button("指定序号…", c.CallbackData("npick", token))),
-		bot.InlineRow(bot.BackTo(c, "返回列表", "list")),
-	))
+	return m.preview(c, d)
 }
 
 // positionReply validates a typed position and stages the rule, re-asking
@@ -281,7 +440,7 @@ func (m *Module) askMoveTo(c *bot.Context, idx int) error {
 		return fmt.Errorf("规则 %d 不存在", idx+1)
 	}
 	if floor := xraycfg.SafeFloor(rules); idx < floor {
-		return fmt.Errorf("第 %d 条是基础设施规则，它的位置不该动", idx+1)
+		return c.Toast("🔒 基础设施规则的位置不能动")
 	}
 	c.AwaitWith("moveto", strconv.Itoa(idx))
 	return c.Replace(movePrompt(rules, idx),
@@ -327,26 +486,20 @@ func (m *Module) moveToReply(c *bot.Context, payload, text string) error {
 		return err
 	}
 	if to == from {
-		return c.Send("位置没变。")
+		c.AwaitWith("moveto", payload)
+		return fmt.Errorf("它已经在第 %d 位了，发送别的序号", to+1)
 	}
 	return m.move(c, from, to)
 }
 
 func (m *Module) stageNew(c *bot.Context, args []string) error {
-	if len(args) < 2 {
-		return nil
-	}
-	raw, ok := c.Unstash(args[0])
-	if !ok {
-		return c.Replace("这个按钮已过期，请重新开始。")
-	}
-	d, err := decodeDraft(raw)
-	if err != nil {
-		return err
+	d, ok := m.loadDraft(c, args)
+	if !ok || len(args) < 2 {
+		return c.Expired()
 	}
 	pos, err := strconv.Atoi(args[1])
 	if err != nil {
-		return fmt.Errorf("位置 %q 不是数字", args[1])
+		return c.Expired()
 	}
 	return m.stage(c, d, pos)
 }
@@ -394,21 +547,86 @@ func (m *Module) stage(c *bot.Context, d draft, pos int) error {
 // bare string in an Xray routing rule is a substring match, far broader than
 // the suffix match the same text means in a geosite source file.
 func normalizeValues(kind, text string) []string {
-	fields := strings.FieldsFunc(text, func(r rune) bool {
-		return r == ' ' || r == '\n' || r == '\t' || r == ',' || r == '\r'
-	})
 	var out []string
-	for _, f := range fields {
-		f = strings.TrimSpace(f)
-		if f == "" {
-			continue
-		}
+	for _, f := range splitValues(text) {
 		if kind == "domain" && !hasRoutingPrefix(f) {
-			f = "domain:" + strings.TrimPrefix(strings.ToLower(f), "www.")
+			// A pasted link means its host.
+			if u, err := url.Parse(f); err == nil && strings.Contains(f, "://") && u.Hostname() != "" {
+				f = u.Hostname()
+			}
+			f = "domain:" + strings.TrimPrefix(strings.ToLower(strings.TrimSuffix(f, ".")), "www.")
 		}
 		out = append(out, f)
 	}
 	return out
+}
+
+// splitValues breaks input on whitespace and on commas, including the
+// full-width ones a Chinese keyboard types; a regexp keeps its commas.
+func splitValues(text string) []string {
+	var out []string
+	for _, field := range strings.Fields(text) {
+		if strings.HasPrefix(strings.ToLower(field), "regexp:") {
+			out = append(out, field)
+			continue
+		}
+		for _, part := range strings.FieldsFunc(field, func(r rune) bool { return r == ',' || r == '，' || r == '、' }) {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	return out
+}
+
+// invalidValues lists entries Xray would reject or that can never match, so
+// they are refused before a typo reaches the config and takes the core down
+// at apply time.
+func invalidValues(kind string, values []string) []string {
+	var bad []string
+	for _, v := range values {
+		if !validValue(kind, v) {
+			bad = append(bad, v)
+		}
+	}
+	return bad
+}
+
+var domainValueRe = regexp.MustCompile(`^(?i)[a-z0-9_*]([a-z0-9_*.-]*[a-z0-9_*])?$`)
+
+func validValue(kind, v string) bool {
+	lower := strings.ToLower(v)
+	if kind == "ip" {
+		switch {
+		case strings.HasPrefix(lower, "geoip:"):
+			return len(v) > len("geoip:")
+		case strings.HasPrefix(lower, "ext:"):
+			return strings.Count(v, ":") >= 2
+		}
+		if net.ParseIP(v) != nil {
+			return true
+		}
+		_, _, err := net.ParseCIDR(v)
+		return err == nil
+	}
+	prefix, rest, _ := strings.Cut(v, ":")
+	switch strings.ToLower(prefix) {
+	case "domain", "full":
+		// An address belongs in an IP rule; a domain rule never sees one.
+		return rest != "" && net.ParseIP(rest) == nil && domainValueRe.MatchString(rest)
+	case "keyword", "regexp", "geosite":
+		return rest != ""
+	case "ext":
+		return strings.Contains(rest, ":")
+	}
+	return false
+}
+
+func valueHint(kind string) string {
+	if kind == "ip" {
+		return "IP 规则只接受 IP、网段（如 10.0.0.0/8）、<code>geoip:</code> 或 <code>ext:</code> 分类"
+	}
+	return "域名规则接受域名或 <code>full:</code> <code>keyword:</code> <code>regexp:</code> <code>geosite:</code> <code>ext:</code> 开头的值；IP 请用 IP 规则"
 }
 
 func hasRoutingPrefix(s string) bool {
@@ -487,11 +705,11 @@ func (m *Module) retarget(c *bot.Context, args []string) error {
 	}
 	raw, ok := c.Unstash(args[1])
 	if !ok {
-		return c.Replace("这个按钮已过期，请重新选择。")
+		return c.Expired()
 	}
 	selected, err := decodeDraft(raw)
 	if err != nil {
-		return err
+		return c.Expired()
 	}
 	tag := selected.Target
 	rules, err := m.rules()
@@ -504,8 +722,7 @@ func (m *Module) retarget(c *bot.Context, args []string) error {
 	isBalancer := selected.Balancer
 	before := rules[idx].Target()
 	if (xraycfg.Target{Tag: tag, Balancer: isBalancer}).Matches(rules[idx]) {
-		return c.Replace("出站没变。", bot.Keyboard(
-			bot.InlineRow(bot.Button("← 返回", c.CallbackData("view", strconv.Itoa(idx))))))
+		return c.Toast("已经是这个出站了")
 	}
 
 	summary := fmt.Sprintf("规则 %d 出站 %s → %s", idx+1, before, tag)

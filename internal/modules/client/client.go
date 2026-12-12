@@ -47,7 +47,7 @@ func (m *Module) Commands() []bot.Command {
 }
 
 func (m *Module) Menu(c *bot.Context) error {
-	return m.list(c, 0, "", false)
+	return m.list(c, 0, "", true)
 }
 
 func (m *Module) Prompt(c *bot.Context, key, text string) error {
@@ -88,6 +88,9 @@ func (m *Module) list(c *bot.Context, page int, filter string, replace bool) err
 	for _, it := range result.Items {
 		sb.WriteString(fmt.Sprintf("%s <b>%s</b>\n      %s · %s\n",
 			statusMark(it), bot.Escape(it.Email), slimTraffic(it), slimExpiry(it)))
+	}
+	if len(result.Items) > 0 {
+		sb.WriteString("\n<i>点客户端查看订阅链接、续期、改额度。</i>\n")
 	}
 	if pages > 1 {
 		sb.WriteString(fmt.Sprintf("\n第 %d / %d 页\n", page+1, pages))
@@ -191,8 +194,8 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 		return m.list(c, atoiArg(args, 0), stashedArg(c, args, 1), true)
 	case "search":
 		c.Await("search")
-		return c.Replace("发送客户端标识片段搜索，发送 <code>-</code> 显示全部：",
-			bot.Keyboard(bot.InlineRow(bot.BackTo(c, "返回列表", "list"))))
+		return c.Replace("<b>🔍 搜索客户端</b>\n\n发送客户端标识（email）的一部分：",
+			bot.Keyboard(bot.InlineRow(bot.BackTo(c, "取消", "list"))))
 	}
 
 	if handled, err := m.manageCallback(c, action, args); handled {
@@ -201,7 +204,7 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 
 	email, ok := resolve(c, args)
 	if !ok {
-		return c.Replace("这个按钮已过期，请重新查找客户端。")
+		return c.Expired()
 	}
 	switch action {
 	case "view":
@@ -300,11 +303,11 @@ func (m *Module) render(c *bot.Context, email, note string, replace bool) error 
 		sb.WriteString(note + "\n\n")
 	}
 	sb.WriteString(fmt.Sprintf("<b>👤 %s</b>\n\n", bot.Escape(email)))
-	sb.WriteString("状态    " + enabledText(t.Enable) + "\n")
-	sb.WriteString("流量    " + trafficText(t) + "\n")
-	sb.WriteString("到期    " + expiryText(t.ExpiryTime) + "\n")
+	sb.WriteString("状态：" + enabledText(t.Enable) + "\n")
+	sb.WriteString("流量：" + trafficText(t) + "\n")
+	sb.WriteString("到期：" + expiryText(t.ExpiryTime) + "\n")
 	if t.LastOnline > 0 {
-		sb.WriteString("最后在线 " + humanMillis(t.LastOnline) + "\n")
+		sb.WriteString("最后在线：" + humanMillis(t.LastOnline) + "\n")
 	}
 
 	token := stashedRef(c, email)
@@ -314,9 +317,9 @@ func (m *Module) render(c *bot.Context, email, note string, replace bool) error 
 	}
 	kb := bot.Keyboard(
 		bot.InlineRow(
-			bot.Button("订阅链接", c.CallbackData("sub", token)),
+			bot.Button("🔗 订阅链接", c.CallbackData("sub", token)),
+			bot.Button("📱 二维码", c.CallbackData("qr", token)),
 			bot.Button("单条链接", c.CallbackData("links", token)),
-			bot.Button("二维码", c.CallbackData("qr", token)),
 		),
 		bot.InlineRow(
 			bot.Button("⏳ 有效期", c.CallbackData("exp", token)),
@@ -328,9 +331,8 @@ func (m *Module) render(c *bot.Context, email, note string, replace bool) error 
 			bot.Button("🗑 删除", c.CallbackData("del", token)),
 		),
 		bot.InlineRow(
-			bot.Button("刷新", c.CallbackData("view", token)),
+			bot.Button("🔄 刷新", c.CallbackData("view", token)),
 			c.ReturnButton("← 返回列表", "client:list"),
-			bot.Home(),
 		),
 	)
 	if replace {
@@ -344,7 +346,10 @@ func (m *Module) subscription(c *bot.Context, email string) error {
 	if err != nil {
 		return err
 	}
-	return c.Send("<b>订阅链接</b>\n"+bot.Code(subURL), backToClient(c, email))
+	// Its own message, so the link stays in the chat to copy or forward; its
+	// button adds the QR code rather than navigating the link away.
+	return c.Send(fmt.Sprintf("<b>🔗 %s 的订阅链接</b>\n%s\n\n<i>点链接即可复制，也可以直接转发这条消息。</i>", bot.Escape(email), bot.Code(subURL)),
+		bot.Keyboard(bot.InlineRow(bot.Button("📱 二维码", c.CallbackData("qr", stashedRef(c, email))))))
 }
 
 func (m *Module) shareLinks(c *bot.Context, email string) error {
@@ -357,14 +362,17 @@ func (m *Module) shareLinks(c *bot.Context, email string) error {
 		return fmt.Errorf("读取链接失败: %w", err)
 	}
 	if len(links) == 0 {
-		return c.Send("这个客户端没有可用的分享链接。")
+		return c.Toast("这个客户端没有可用的分享链接")
 	}
 	var sb strings.Builder
 	sb.WriteString(fmt.Sprintf("<b>单条链接 — %s</b>\n\n", bot.Escape(email)))
 	for _, l := range links {
 		sb.WriteString(bot.Code(l) + "\n\n")
 	}
-	return c.Send(sb.String(), backToClient(c, email))
+	token := stashedRef(c, email)
+	return c.Send(sb.String(), bot.Keyboard(bot.InlineRow(
+		bot.Button("🔗 订阅链接", c.CallbackData("sub", token)),
+		bot.Button("📱 二维码", c.CallbackData("qr", token)))))
 }
 
 func (m *Module) qr(c *bot.Context, email string) error {
@@ -376,7 +384,8 @@ func (m *Module) qr(c *bot.Context, email string) error {
 	if err != nil {
 		return fmt.Errorf("生成二维码失败: %w", err)
 	}
-	return c.SendPhoto("sub.png", png, "订阅二维码 — "+bot.Escape(email), backToClient(c, email))
+	return c.SendPhoto("sub.png", png, "📱 "+bot.Escape(email)+" 的订阅二维码",
+		bot.Keyboard(bot.InlineRow(bot.Button("🔗 订阅链接", c.CallbackData("sub", stashedRef(c, email))))))
 }
 
 func (m *Module) traffic(c *bot.Context, email string) error {
@@ -428,7 +437,7 @@ func (m *Module) subURL(email string) (string, error) {
 
 // Detail actions carry the original list context through the client screen.
 func backToClient(c *bot.Context, email string) *telego.InlineKeyboardMarkup {
-	return bot.Keyboard(bot.InlineRow(bot.Back(c, "view", stashedRef(c, email))))
+	return bot.Keyboard(bot.InlineRow(bot.BackTo(c, "返回客户端", "view", stashedRef(c, email))))
 }
 
 func statusMark(it panel.ClientSlim) string {
@@ -494,5 +503,5 @@ func humanBytes(b int64) string {
 		div *= unit
 		exp++
 	}
-	return fmt.Sprintf("%.2f %cB", float64(b)/float64(div), "KMGTPE"[exp])
+	return fmt.Sprintf("%.1f %cB", float64(b)/float64(div), "KMGTPE"[exp])
 }

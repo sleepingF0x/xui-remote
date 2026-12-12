@@ -39,7 +39,7 @@ func (m *Module) Commands() []bot.Command {
 	}
 }
 
-func (m *Module) Menu(c *bot.Context) error { return m.diff(c, false) }
+func (m *Module) Menu(c *bot.Context) error { return m.diff(c, true) }
 
 func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	switch action {
@@ -63,7 +63,8 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 		if err := m.txn.DiscardAt(c.Revision); err != nil {
 			return err
 		}
-		return c.Replace("已丢弃全部暂存改动。")
+		_ = c.Toast("🗑 已丢弃全部暂存改动")
+		return m.diff(c, true)
 	case "snaps":
 		return m.snapshots(c, true)
 	case "rb":
@@ -78,15 +79,30 @@ func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 
 func (m *Module) keep(c *bot.Context, args []string) error {
 	if len(args) == 0 {
-		return nil
+		return c.Expired()
 	}
 	if err := m.txn.Keep(args[0]); errors.Is(err, txn.ErrNotAwaiting) {
-		return c.Send("这次改动已确认过，或已不在确认期内，无需再保留。")
+		c.DropButtons(m.afterKeep(c, args[0]))
+		return c.Toast("这次改动已经保留过，或已过了确认期")
 	} else if err != nil {
 		return err
 	}
-	return c.Send(fmt.Sprintf("✅ 已保留改动，不会自动回滚。\n需要时仍可从快照 <code>%s</code> 回滚。", bot.Escape(args[0])),
-		bot.Keyboard(bot.InlineRow(bot.Home())))
+	// The report stays readable; only its keep button goes, so it cannot be
+	// mistaken for a still-open decision.
+	c.DropButtons(m.afterKeep(c, args[0]))
+	return c.Send(fmt.Sprintf("✅ <b>已保留改动</b>，不会自动回滚。\n\n以后需要时，仍可在「配置快照」里回滚到提交前的配置（<code>%s</code>）。", bot.Escape(args[0])),
+		bot.Keyboard(bot.InlineRow(bot.Button("🕓 配置快照", bot.CallbackData(m.Name(), "snaps")), bot.Home())))
+}
+
+// afterKeep is a report's keyboard once its change is kept: rollback stays.
+func (m *Module) afterKeep(c *bot.Context, snapshotID string) *telego.InlineKeyboardMarkup {
+	if view, err := m.txn.View(); err == nil {
+		c.Revision = view.Version
+	}
+	return bot.Keyboard(
+		bot.InlineRow(bot.Button("回滚这次改动", c.CallbackData("rb", snapshotID))),
+		bot.InlineRow(bot.Home()),
+	)
 }
 
 // pollInterval is how often the probation deadline is checked. Precision of a
@@ -161,29 +177,29 @@ func (m *Module) diff(c *bot.Context, replace bool) error {
 	st := view.Staging
 	if st == nil {
 		kb := bot.Keyboard(bot.InlineRow(
-			bot.Button("配置快照", c.CallbackData("snaps")),
+			bot.Button("🕓 配置快照", c.CallbackData("snaps")),
 			bot.Home(),
 		))
-		return send(c, replace, "<b>⚙️ 配置</b>\n\n暂存区是空的，当前配置即线上配置。", kb)
+		return send(c, replace, "<b>⚙️ 配置</b>\n\n暂存区是空的，没有待提交的改动。\n\n<i>在「🔀 路由」「📡 出站」里做的修改会先放在这里，确认无误后一起提交。</i>", kb)
 	}
 	changes, err := xraycfg.Changes(st.Base, st.Draft, st.RuleOrigins)
 	if err != nil {
 		return err
 	}
 	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf("<b>⚙️ 最终变化（%d 项）</b>\n\n", len(changes)))
+	sb.WriteString(fmt.Sprintf("<b>⚙️ 待提交的改动（%d 项）</b>\n\n", len(changes)))
 	if len(changes) == 0 {
-		sb.WriteString("没有实际变化，无需提交。可丢弃暂存记录。")
+		sb.WriteString("改来改去又回到了原样，没有实际变化，无需提交。可以丢弃暂存记录。")
 	} else {
 		sb.WriteString(describeChanges(changes))
-		sb.WriteString("\n<i>草稿尚未生效。提交会重启 Xray，断开当前连接。</i>")
+		sb.WriteString("\n<i>还没生效。提交会重启 Xray，当前连接会断开几秒。</i>")
 	}
 
 	kb := bot.Keyboard(
 		bot.InlineRow(bot.Button("✅ 提交并重启", c.CallbackData("apply"))),
 		bot.InlineRow(
-			bot.Button("丢弃", c.CallbackData("discard")),
-			bot.Button("配置快照", c.CallbackData("snaps")),
+			bot.Button("🗑 丢弃", c.CallbackData("discard")),
+			bot.Button("🕓 配置快照", c.CallbackData("snaps")),
 		),
 		bot.InlineRow(bot.Home()),
 	)
@@ -212,9 +228,13 @@ func (m *Module) confirmApply(c *bot.Context, replace bool) error {
 	if len(changes) == 0 {
 		return send(c, replace, txn.ErrNoChanges.Error(), bot.Keyboard(bot.InlineRow(bot.Button("返回暂存区", "config:diff"))))
 	}
-	body := fmt.Sprintf("确认提交 <b>%d</b> 项改动？\n\n<b>Xray 会重启，当前所有连接断开。</b>", len(changes))
+	body := fmt.Sprintf("确认提交 <b>%d</b> 项改动？\n\n<b>Xray 会重启，当前所有连接断开几秒。</b>", len(changes))
+	if m.txn.ConfirmWindow() > 0 {
+		body += fmt.Sprintf("\n\n提交后有 %d 分钟确认期：期间点「保留改动」才算定下来，否则自动恢复原配置。改动万一让你连不上，什么都不用做，到时就会恢复。",
+			int(m.txn.ConfirmWindow().Minutes()))
+	}
 	return send(c, replace, body, bot.Keyboard(
-		bot.InlineRow(bot.Button("确认提交", c.CallbackData("applygo"))),
+		bot.InlineRow(bot.Button("✅ 确认提交", c.CallbackData("applygo"))),
 		bot.InlineRow(bot.Button("取消", "config:diff")),
 	))
 }
@@ -222,7 +242,7 @@ func (m *Module) confirmApply(c *bot.Context, replace bool) error {
 func (m *Module) apply(c *bot.Context, force bool) error {
 	// Watching the core settle takes a few seconds; say so instead of leaving
 	// the confirmation screen sitting there looking untapped.
-	_ = c.Replace("⏳ 正在记录路由基线并提交，随后确认 Xray 能正常运行…")
+	_ = c.Progress("正在提交并重启 Xray，随后检查它是否正常运行…")
 	baseline := m.baseline(c.Revision)
 	res, err := m.txn.ApplyAt(c.Revision, force, c.ChatID)
 	if errors.Is(err, txn.ErrConflict) {
@@ -293,8 +313,8 @@ func (m *Module) apply(c *bot.Context, force bool) error {
 	}
 	// Report the apply before verifying: the probes take a few seconds each and
 	// the operator should not be left wondering whether the write landed.
-	sb.WriteString(fmt.Sprintf("\n\n正在验证 %d 项…", len(checks)+baseline.Size()))
-	if err := c.Replace(sb.String(), bot.Keyboard(rows...)); err != nil {
+	summary := sb.String()
+	if err := c.Replace(summary+fmt.Sprintf("\n\n⏳ 正在抽查 %d 项路由…", len(checks)+baseline.Size()), bot.Keyboard(rows...)); err != nil {
 		return err
 	}
 	results := m.verifier.Run(checks)
@@ -306,7 +326,7 @@ func (m *Module) apply(c *bot.Context, force bool) error {
 		}
 		side = collateral{stale: true}
 	}
-	return m.report(c, results, side, res.Snapshot.ID)
+	return m.report(c, summary, results, side, res.Snapshot.ID)
 }
 
 // baseline records, against the core still running the old config, where the
@@ -431,7 +451,10 @@ func coreDetail(h txn.Health) string {
 
 // report renders verification results and, for a rule that did not take
 // effect, names the earlier rule that most likely swallowed it.
-func (m *Module) report(c *bot.Context, results []verify.Result, side collateral, snapshotID string) error {
+func (m *Module) report(c *bot.Context, summary string, results []verify.Result, side collateral, snapshotID string) error {
+	// The summary no longer promises a check in progress; its buttons stay
+	// until the report below takes over.
+	_ = c.Replace(summary, bot.Keyboard(m.confirmRows(c, snapshotID)...))
 	var sb strings.Builder
 	passed, failed := 0, 0
 
@@ -497,8 +520,8 @@ func failingRuleIndex(results []verify.Result) (int, bool) {
 }
 
 func (m *Module) confirmDiscard(c *bot.Context) error {
-	return c.Replace("确认丢弃全部暂存改动？", bot.Keyboard(
-		bot.InlineRow(bot.Button("确认丢弃", c.CallbackData("discardgo"))),
+	return c.Replace("确认丢弃全部暂存改动？\n\n<i>线上配置不受影响，只是放弃还没提交的修改。</i>", bot.Keyboard(
+		bot.InlineRow(bot.Button("🗑 确认丢弃", c.CallbackData("discardgo"))),
 		bot.InlineRow(bot.Button("取消", c.CallbackData("diff"))),
 	))
 }
@@ -515,7 +538,7 @@ func (m *Module) snapshots(c *bot.Context, replace bool) error {
 		return err
 	}
 	if len(snaps) == 0 {
-		return send(c, replace, "还没有配置快照。每次提交前会自动存一份。",
+		return send(c, replace, "<b>🕓 配置快照</b>\n\n还没有快照。每次提交或回滚前会自动存一份。",
 			bot.Keyboard(bot.InlineRow(bot.BackTo(c, "返回配置", "diff"))))
 	}
 
@@ -537,27 +560,31 @@ func (m *Module) snapshots(c *bot.Context, replace bool) error {
 
 func (m *Module) confirmRollback(c *bot.Context, args []string) error {
 	if len(args) == 0 {
-		return nil
+		return c.Expired()
 	}
 	return c.Replace(
-		fmt.Sprintf("确认回滚到快照 <code>%s</code>？\n\n<b>会整份写回配置并重启 Xray</b>，该快照之后的所有配置改动都会被撤销。", args[0]),
+		fmt.Sprintf("确认回滚到快照 <code>%s</code>？\n\n<b>会整份写回配置并重启 Xray</b>，该快照之后的所有配置改动都会被撤销。回滚前的配置也会存一份快照，可以再滚回来。", bot.Escape(args[0])),
 		bot.Keyboard(
-			bot.InlineRow(bot.Button("确认回滚", c.CallbackData("rbgo", args[0]))),
+			bot.InlineRow(bot.Button("⏪ 确认回滚", c.CallbackData("rbgo", args[0]))),
 			bot.InlineRow(bot.Button("取消", c.CallbackData("snaps"))),
 		))
 }
 
 func (m *Module) rollback(c *bot.Context, args []string) error {
 	if len(args) == 0 {
-		return nil
+		return c.Expired()
 	}
+	_ = c.Progress("正在回滚并重启 Xray…")
 	health, err := m.txn.RollbackAt(c.Revision, args[0])
 	if err != nil {
 		return fmt.Errorf("回滚失败: %w", err)
 	}
+	if view, err := m.txn.View(); err == nil {
+		c.Revision = view.Version
+	}
 	return c.Replace(
-		fmt.Sprintf("✅ 已回滚到 <code>%s</code>%s\n\n回滚前的状态也存了快照，可以再滚回去。", args[0], healthLine(health)),
-		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "返回快照列表", "snaps"))))
+		fmt.Sprintf("✅ 已回滚到 <code>%s</code>%s\n\n回滚前的配置也存了快照，可以再滚回去。", bot.Escape(args[0]), healthLine(health)),
+		bot.Keyboard(bot.InlineRow(bot.BackTo(c, "配置快照", "snaps"), bot.Home())))
 }
 
 // healthLine is the core's state after a write, as a sentence tail.

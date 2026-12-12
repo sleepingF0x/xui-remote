@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -37,8 +38,15 @@ type screen struct {
 	Text      string `json:"text"`
 	ParseMode string `json:"parse_mode"`
 	Markup    struct {
-		Rows [][]telego.InlineKeyboardButton `json:"inline_keyboard"`
+		Rows  [][]telego.InlineKeyboardButton `json:"inline_keyboard"`
+		Reply [][]telego.KeyboardButton       `json:"keyboard"`
 	} `json:"reply_markup"`
+	// Toast is the answer to a button press, shown over the screen rather
+	// than as a message of its own.
+	Toast bool `json:"-"`
+	Alert bool `json:"-"`
+	// Method is the Bot API call that produced this screen.
+	Method string `json:"-"`
 }
 
 type harness struct {
@@ -56,6 +64,10 @@ type harness struct {
 	xray     string
 	restarts int
 	config   *configtxn.Module
+	// refuseAnswers makes Telegram reject callback answers, as it does for a
+	// query answered too late.
+	refuseAnswers atomic.Bool
+	deleted       []int
 }
 
 const brokenMarker = "BROKEN"
@@ -71,18 +83,68 @@ func newHarness(t *testing.T, template string, hook func(http.ResponseWriter, *h
 	t.Cleanup(ps.Close)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if strings.HasSuffix(r.URL.Path, "answerCallbackQuery") {
+		method := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		switch method {
+		case "answerCallbackQuery":
+			var a struct {
+				ID    string `json:"callback_query_id"`
+				Text  string `json:"text"`
+				Alert bool   `json:"show_alert"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&a)
+			if h.refuseAnswers.Load() {
+				fmt.Fprint(w, `{"ok":false,"error_code":400,"description":"Bad Request: query is too old and response timeout expired or query ID is invalid"}`)
+				return
+			}
+			if a.Text != "" {
+				var chat int64
+				fmt.Sscan(a.ID, &chat)
+				h.mu.Lock()
+				h.screens = append(h.screens, screen{ChatID: chat, Text: a.Text, Toast: true, Alert: a.Alert, Method: method})
+				h.mu.Unlock()
+			}
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
+			return
+		case "deleteMessage":
+			var d struct {
+				MessageID int `json:"message_id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&d)
+			h.mu.Lock()
+			h.deleted = append(h.deleted, d.MessageID)
+			h.mu.Unlock()
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+			return
+		case "setMyCommands":
+			fmt.Fprint(w, `{"ok":true,"result":true}`)
+			return
+		case "sendPhoto":
+			// Multipart; only the fact that a photo went out matters here.
+			chat, _ := strconv.ParseInt(r.FormValue("chat_id"), 10, 64)
+			h.mu.Lock()
+			s := screen{ChatID: chat, MessageID: len(h.screens) + 1, Text: r.FormValue("caption"), Method: method}
+			_ = json.Unmarshal([]byte(r.FormValue("reply_markup")), &s.Markup)
+			h.screens = append(h.screens, s)
+			h.mu.Unlock()
+			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"date":1,"chat":{"id":%d,"type":"private"}}}`, s.MessageID, s.ChatID)
 			return
 		}
 		var s screen
 		if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
 			t.Errorf("Telegram request: %v", err)
 		}
+		s.Method = method
 		h.mu.Lock()
 		if s.MessageID == 0 {
 			s.MessageID = len(h.screens) + 1
 		}
+		// Every screen needs a way onward. Only a placeholder for work in
+		// progress may go without buttons, so it cannot be tapped twice.
+		// A long output split across messages carries its buttons on the last one.
+		if len(s.Markup.Rows) == 0 && len(s.Markup.Reply) == 0 && !strings.HasPrefix(s.Text, "⏳") && method != "editMessageReplyMarkup" && len(s.Text) < 3500 {
+			t.Errorf("dead end, no buttons on %s: %q", method, s.Text)
+		}
+		checkScreen(t, s)
 		h.screens = append(h.screens, s)
 		h.mu.Unlock()
 		fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"date":1,"chat":{"id":%d,"type":"private"}}}`, s.MessageID, s.ChatID)
@@ -105,6 +167,29 @@ func newHarness(t *testing.T, template string, hook func(http.ResponseWriter, *h
 	h.bot = bot.NewWithAPI(api, []int64{1, 2, groupChat})
 	h.bot.Register(routing.New(h.manager), outbound.New(p, h.manager), inbound.New(p), routetest.New(p, h.manager), h.config, client.New(p, st), status.New(p))
 	return h
+}
+
+// checkScreen holds every screen to what Telegram accepts: markup that parses,
+// and buttons whose callback data fits the 64-byte limit.
+func checkScreen(t *testing.T, s screen) {
+	dec := xml.NewDecoder(strings.NewReader("<root>" + s.Text + "</root>"))
+	for {
+		_, err := dec.Token()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Errorf("malformed HTML (%v) in %q", err, s.Text)
+			break
+		}
+	}
+	for _, row := range s.Markup.Rows {
+		for _, b := range row {
+			if len(b.CallbackData) > 64 || b.CallbackData == "" {
+				t.Errorf("button %q has callback data of %d bytes", b.Text, len(b.CallbackData))
+			}
+		}
+	}
 }
 
 func reply(w http.ResponseWriter, obj any) {
@@ -177,6 +262,39 @@ func (h *harness) startLocked() {
 	}
 }
 
+// told reports whether the latest feedback in chat, a screen or a toast over
+// it, contains want.
+func (h *harness) told(chat int64, want string) bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := len(h.screens) - 1; i >= 0; i-- {
+		s := h.screens[i]
+		if s.ChatID != chat {
+			continue
+		}
+		if strings.Contains(s.Text, want) {
+			return true
+		}
+		if !s.Toast {
+			return false
+		}
+	}
+	return false
+}
+
+// feedback is the latest thing chat was told: a toast if one came after the
+// last screen, otherwise that screen's text.
+func (h *harness) feedback(chat int64) string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for i := len(h.screens) - 1; i >= 0; i-- {
+		if h.screens[i].ChatID == chat {
+			return h.screens[i].Text
+		}
+	}
+	return ""
+}
+
 // saw reports whether any screen sent to chat contains want, for text that a
 // later message (such as the verification report) has scrolled past.
 func (h *harness) saw(chat int64, want string) {
@@ -209,7 +327,7 @@ func (h *harness) last(chat int64) screen {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	for i := len(h.screens) - 1; i >= 0; i-- {
-		if h.screens[i].ChatID == chat {
+		if h.screens[i].ChatID == chat && !h.screens[i].Toast && h.screens[i].Method != "editMessageReplyMarkup" {
 			return h.screens[i]
 		}
 	}
@@ -238,13 +356,14 @@ func (h *harness) press(chat int64, label string) {
 func (h *harness) tap(chat int64, id int, data string) { h.tapAs(chat, chat, id, data) }
 
 func (h *harness) tapAs(chat, user int64, id int, data string) {
-	h.bot.HandleUpdate(context.Background(), telego.Update{CallbackQuery: &telego.CallbackQuery{ID: "callback", From: telego.User{ID: user}, Data: data, Message: &telego.Message{MessageID: id, Chat: chatOf(chat)}}})
+	h.bot.HandleUpdate(context.Background(), telego.Update{CallbackQuery: &telego.CallbackQuery{ID: strconv.FormatInt(chat, 10), From: telego.User{ID: user}, Data: data, Message: &telego.Message{MessageID: id, Chat: chatOf(chat)}}})
 }
 func (h *harness) contains(chat int64, want string) {
 	h.t.Helper()
-	if s := h.last(chat); !strings.Contains(s.Text, want) {
-		h.t.Fatalf("screen %q does not contain %q", s.Text, want)
+	if h.told(chat, want) {
+		return
 	}
+	h.t.Fatalf("screen %q does not contain %q", h.feedback(chat), want)
 }
 
 func TestSlashCommandButtonsAndReplies(t *testing.T) {
@@ -256,9 +375,9 @@ func TestSlashCommandButtonsAndReplies(t *testing.T) {
 	h.contains(1, "筛选")
 	h.send(1, "/test")
 	h.send(1, "example.com")
-	h.contains(1, "→ <b>C</b>")
+	h.contains(1, "→ 走 <b>C</b>")
 	h.send(1, "/status")
-	h.press(1, "刷新")
+	h.press(1, "🔄 刷新")
 	h.contains(1, "12.5%")
 }
 
@@ -303,10 +422,10 @@ func TestEditDuringApplyIsNeverSilentlyLost(t *testing.T) {
 	h.press(1, "✅ 提交并重启")
 	confirm := h.last(1)
 	done := make(chan struct{})
-	go func() { defer close(done); h.tap(1, confirm.MessageID, button(confirm, "确认提交")) }()
+	go func() { defer close(done); h.tap(1, confirm.MessageID, button(confirm, "✅ 确认提交")) }()
 	waitFor(t, entered)
 	h.retarget(2, 2, "C")
-	feedback := h.last(2).Text
+	feedback := h.feedback(2)
 	unblock()
 	waitFor(t, done)
 	h.send(2, "⚙️ 配置")
@@ -320,12 +439,12 @@ func TestEditDuringApplyIsNeverSilentlyLost(t *testing.T) {
 func TestOldConfirmationDoesNotDeleteAnotherRule(t *testing.T) {
 	h := newHarness(t, initial, nil)
 	h.openRule(1, 2)
-	h.press(1, "删除")
+	h.press(1, "🗑 删除")
 	old := h.last(1)
 	h.openRule(1, 1)
-	h.press(1, "删除")
-	h.press(1, "确认删除")
-	h.tap(1, old.MessageID, button(old, "确认删除"))
+	h.press(1, "🗑 删除")
+	h.press(1, "🗑 确认删除")
+	h.tap(1, old.MessageID, button(old, "🗑 确认删除"))
 	h.contains(1, "刷新")
 	h.send(1, "🔀 路由")
 	h.contains(1, "b.test")
@@ -399,7 +518,7 @@ func TestLongLogIsCompleteUTF8AndValidHTML(t *testing.T) {
 	})
 	h.send(1, "/status")
 	start := len(h.screens)
-	h.press(1, "错误输出")
+	h.press(1, "📜 错误输出")
 	var got strings.Builder
 	for i, s := range h.screens[start:] {
 		if !utf8.ValidString(s.Text) || len(s.Text) > 4096 {
@@ -433,7 +552,7 @@ func (h *harness) apply(chat int64) {
 	h.t.Helper()
 	h.send(chat, "⚙️ 配置")
 	h.press(chat, "✅ 提交并重启")
-	h.press(chat, "确认提交")
+	h.press(chat, "✅ 确认提交")
 }
 func TestFinalPreviewAndVerificationIgnoreIntermediateTarget(t *testing.T) {
 	calls := 0
@@ -453,12 +572,12 @@ func TestFinalPreviewAndVerificationIgnoreIntermediateTarget(t *testing.T) {
 	h.retarget(1, 1, "B")
 	h.retarget(1, 1, "C")
 	h.send(1, "⚙️ 配置")
-	h.contains(1, "最终变化")
+	h.contains(1, "待提交的改动")
 	if strings.Contains(h.last(1).Text, "→ B") {
 		t.Fatal("intermediate target in preview")
 	}
 	h.press(1, "✅ 提交并重启")
-	h.press(1, "确认提交")
+	h.press(1, "✅ 确认提交")
 	h.contains(1, "1/1")
 	if calls != 1 {
 		t.Fatalf("verification ran %d times", calls)
@@ -582,14 +701,14 @@ func TestStaleEditsAndConfirmationsHaveNoEffect(t *testing.T) {
 				h.press(1, "+ 添加值")
 			case "丢弃":
 				h.send(1, "⚙️ 配置")
-				h.press(1, "丢弃")
+				h.press(1, "🗑 丢弃")
 				old = h.last(1)
-				data = button(old, "确认丢弃")
+				data = button(old, "🗑 确认丢弃")
 			case "提交":
 				h.send(1, "⚙️ 配置")
 				h.press(1, "✅ 提交并重启")
 				old = h.last(1)
-				data = button(old, "确认提交")
+				data = button(old, "✅ 确认提交")
 			case "跨聊天":
 				h.openRule(2, 2)
 				old = h.last(2)
@@ -625,8 +744,8 @@ func TestVerificationTracksFinalPositionsAndSkipsDeletedRules(t *testing.T) {
 	})
 	h.retarget(1, 1, "C")
 	h.openRule(1, 1)
-	h.press(1, "删除")
-	h.press(1, "确认删除")
+	h.press(1, "🗑 删除")
+	h.press(1, "🗑 确认删除")
 	h.openRule(1, 2)
 	h.press(1, "↑ 上移")
 	h.apply(1)
@@ -692,7 +811,7 @@ func TestPanelConflictAndRollbackPreservePendingDraft(t *testing.T) {
 	h.live = json.RawMessage(strings.Replace(initial, "domain:c.test", "domain:external.test", 1))
 	h.mu.Unlock()
 	h.send(1, "/apply")
-	h.press(1, "确认提交")
+	h.press(1, "✅ 确认提交")
 	h.contains(1, "面板侧配置已变更")
 	if h.writes != 0 {
 		t.Fatal("external changes overwritten without confirmation")
@@ -702,7 +821,7 @@ func TestPanelConflictAndRollbackPreservePendingDraft(t *testing.T) {
 		t.Fatal("explicit override did not apply")
 	}
 	h.send(1, "⚙️ 配置")
-	h.press(1, "配置快照")
+	h.press(1, "🕓 配置快照")
 	snapshots := h.last(1)
 	var rb string
 	for _, row := range snapshots.Markup.Rows {
@@ -716,10 +835,10 @@ func TestPanelConflictAndRollbackPreservePendingDraft(t *testing.T) {
 	h.tap(1, snapshots.MessageID, rb)
 	confirm := h.last(1)
 	h.retarget(2, 2, "C")
-	h.tap(1, confirm.MessageID, button(confirm, "确认回滚"))
+	h.tap(1, confirm.MessageID, button(confirm, "⏪ 确认回滚"))
 	h.contains(1, "刷新")
 	h.send(1, "⚙️ 配置")
-	h.press(1, "配置快照")
+	h.press(1, "🕓 配置快照")
 	snapshots = h.last(1)
 	rb = ""
 	for _, row := range snapshots.Markup.Rows {
@@ -731,14 +850,14 @@ func TestPanelConflictAndRollbackPreservePendingDraft(t *testing.T) {
 		}
 	}
 	h.tap(1, snapshots.MessageID, rb)
-	h.press(1, "确认回滚")
+	h.press(1, "⏪ 确认回滚")
 	h.contains(1, "先提交或丢弃")
 	if h.writes != 1 {
 		t.Fatal("rollback overwrote a pending draft")
 	}
 	h.send(1, "⚙️ 配置")
-	h.press(1, "丢弃")
-	h.press(1, "确认丢弃")
+	h.press(1, "🗑 丢弃")
+	h.press(1, "🗑 确认丢弃")
 	h.send(1, "/rollback")
 	snapshots = h.last(1)
 	for _, row := range snapshots.Markup.Rows {
@@ -750,7 +869,7 @@ func TestPanelConflictAndRollbackPreservePendingDraft(t *testing.T) {
 		}
 	}
 	h.tap(1, snapshots.MessageID, rb)
-	h.press(1, "确认回滚")
+	h.press(1, "⏪ 确认回滚")
 	h.contains(1, "已回滚")
 	if h.writes != 2 {
 		t.Fatal("valid rollback did not execute")
@@ -859,7 +978,7 @@ func TestRepeatedRuleEditsCollapseToOneFinalChange(t *testing.T) {
 	h.press(1, "改匹配值")
 	h.press(1, "✕ domain:a.test")
 	h.send(1, "⚙️ 配置")
-	h.contains(1, "最终变化（1 项）")
+	h.contains(1, "待提交的改动（1 项）")
 	for _, want := range []string{"outboundTag", "domain:a.test", "domain:new.test", "修改规则"} {
 		h.contains(1, want)
 	}
@@ -948,7 +1067,7 @@ func TestConcurrentEditsKeepEveryAcknowledgedChange(t *testing.T) {
 		index int
 		want  string
 	}{{1, 0, "B"}, {2, 1, "C"}} {
-		feedback := h.last(tc.chat).Text
+		feedback := h.feedback(tc.chat)
 		if strings.Contains(feedback, "已暂存") {
 			if rules[tc.index].(map[string]any)["outboundTag"] != tc.want {
 				t.Fatal("acknowledged edit lost")
@@ -965,7 +1084,7 @@ func TestEditingIdenticalNeighbourDoesNotInventMoves(t *testing.T) {
 	h := newHarness(t, tpl, nil)
 	h.retarget(1, 1, "B")
 	h.send(1, "⚙️ 配置")
-	h.contains(1, "最终变化（1 项）")
+	h.contains(1, "待提交的改动（1 项）")
 	if strings.Contains(h.last(1).Text, "顺序调整") {
 		t.Fatal("field edit invented a move")
 	}
@@ -989,29 +1108,29 @@ func TestOutboundAndInboundCommandsAndOldDelete(t *testing.T) {
 		return false
 	})
 	h.send(1, "/outbounds")
-	h.press(1, "2")
-	h.press(1, "删除")
+	h.press(1, "2. B")
+	h.press(1, "🗑 删除")
 	old := h.last(1)
 	h.send(2, "📡 出站")
-	h.press(2, "1")
-	h.press(2, "删除")
-	h.press(2, "确认删除")
-	h.tap(1, old.MessageID, button(old, "确认删除"))
+	h.press(2, "1. A")
+	h.press(2, "🗑 删除")
+	h.press(2, "🗑 确认删除")
+	h.tap(1, old.MessageID, button(old, "🗑 确认删除"))
 	h.contains(1, "刷新")
 	h.send(1, "/outbounds")
 	h.contains(1, "B")
 	h.contains(1, "C")
 	h.send(1, "/health")
-	h.press(1, "重新测试")
+	h.press(1, "🔄 重新测试")
 	h.contains(1, "15 ms")
 	h.send(1, "/inbounds")
-	h.press(1, "停用 入口")
+	h.press(1, "⏸ 停用 入口")
 	h.press(1, "取消")
 	h.contains(1, "入口")
 	if toggles != 0 {
 		t.Fatal("cancel toggled inbound")
 	}
-	h.press(1, "停用 入口")
+	h.press(1, "⏸ 停用 入口")
 	h.press(1, "确认停用")
 	if toggles != 1 {
 		t.Fatal("slash command confirmation didn't execute")
@@ -1071,8 +1190,8 @@ func TestNewRuleTargetsReachPanelAndNewThenDeletedIsNetZero(t *testing.T) {
 	h.send(1, "new.test")
 	h.press(1, "末尾")
 	h.openRule(1, 4)
-	h.press(1, "删除")
-	h.press(1, "确认删除")
+	h.press(1, "🗑 删除")
+	h.press(1, "🗑 确认删除")
 	h.send(1, "/diff")
 	h.contains(1, "没有实际变化")
 	if h.writes != 0 {

@@ -38,7 +38,7 @@ func (m *Module) Commands() []bot.Command {
 	}
 }
 
-func (m *Module) Menu(c *bot.Context) error { return m.overview(c, false) }
+func (m *Module) Menu(c *bot.Context) error { return m.overview(c, true) }
 
 func (m *Module) Callback(c *bot.Context, action string, args []string) error {
 	if action == "view" || action == "del" || action == "delgo" {
@@ -114,13 +114,17 @@ func (m *Module) overview(c *bot.Context, replace bool) error {
 			sb.WriteString("  " + subLine(s) + "\n")
 		}
 	}
-	sb.WriteString("\n<i>订阅节点由面板在生成配置时合并，不在模板里，也不在配置快照范围内。</i>")
+	sb.WriteString("\n<i>点出站查看详情。订阅节点由面板生成配置时合并进去，不在这个列表里。</i>")
 
 	var rows [][]telego.InlineKeyboardButton
 	var row []telego.InlineKeyboardButton
 	for _, ob := range obs {
-		row = append(row, bot.Button(strconv.Itoa(ob.Index+1), c.CallbackData("view", strconv.Itoa(ob.Index))))
-		if len(row) == 6 {
+		tag := ob.Tag
+		if tag == "" {
+			tag = "(无 tag)"
+		}
+		row = append(row, bot.Button(fmt.Sprintf("%d. %s", ob.Index+1, truncate(tag, 16)), c.CallbackData("view", strconv.Itoa(ob.Index))))
+		if len(row) == 2 {
 			rows = append(rows, row)
 			row = nil
 		}
@@ -164,39 +168,40 @@ func (m *Module) health(c *bot.Context, replace bool) error {
 		probe = append(probe, raw)
 		labels = append(labels, ob.Tag)
 	}
+	back := bot.InlineRow(bot.Button("← 返回出站", c.CallbackData("menu")))
 	if len(probe) == 0 {
-		return c.Send("没有可测试的出站。")
+		return c.Replace("<b>🩺 出站连通性</b>\n\n没有可测试的出站（blackhole、dns 这类出站不需要测试）。", bot.Keyboard(back))
 	}
 
 	all, _ := json.Marshal(tpl["outbounds"])
-	if err := send(c, replace, fmt.Sprintf("正在测试 %d 个出站…", len(probe)), nil); err != nil {
-		return err
-	}
+	_ = c.Progress(fmt.Sprintf("正在测试 %d 个出站，可能要十几秒…", len(probe)))
 	results, err := m.panel.TestOutbounds(probe, all, "")
 	if err != nil {
 		return fmt.Errorf("测试失败: %w", err)
 	}
 
 	var sb strings.Builder
-	sb.WriteString("<b>🩺 出站连通性</b>\n\n")
+	ok := 0
 	for i, r := range results {
 		label := r.Tag
 		if label == "" && i < len(labels) {
 			label = labels[i]
 		}
 		if r.Success {
-			sb.WriteString(fmt.Sprintf("✅ %-16s %d ms\n", bot.Escape(label), r.Delay))
+			ok++
+			sb.WriteString(fmt.Sprintf("✅ %s · %d ms\n", bot.Escape(label), r.Delay))
 			continue
 		}
 		reason := r.Error
 		if reason == "" {
 			reason = "失败"
 		}
-		sb.WriteString(fmt.Sprintf("❌ %-16s %s\n", bot.Escape(label), bot.Escape(truncate(reason, 60))))
+		sb.WriteString(fmt.Sprintf("❌ %s · %s\n", bot.Escape(label), bot.Escape(truncate(reason, 60))))
 	}
-	return c.Send(sb.String(), bot.Keyboard(
-		bot.InlineRow(bot.Button("重新测试", c.CallbackData("health"))),
-		bot.InlineRow(bot.Button("← 返回", c.CallbackData("menu"))),
+	head := fmt.Sprintf("<b>🩺 出站连通性</b>  %d/%d 可用\n\n", ok, len(results))
+	return c.Replace(head+sb.String(), bot.Keyboard(
+		bot.InlineRow(bot.Button("🔄 重新测试", c.CallbackData("health"))),
+		back,
 	))
 }
 
@@ -206,14 +211,23 @@ func (m *Module) view(c *bot.Context, idx int) error {
 		return err
 	}
 	if idx < 0 || idx >= len(obs) {
-		return fmt.Errorf("出站 %d 不存在", idx+1)
+		return c.Expired()
 	}
 	ob := obs[idx]
-	body := fmt.Sprintf("<b>出站 %d — %s</b>\n\n%s",
-		idx+1, bot.Escape(ob.Tag), bot.Code(truncate(xraycfg.RawJSON(ob.Raw), 3000)))
+	note := ""
+	if idx == 0 {
+		note = "\n<i>默认出站：没有命中任何路由规则的流量走这里。</i>"
+	}
+	if refs := m.rulesReferencing(ob.Tag); len(refs) > 0 {
+		note += fmt.Sprintf("\n<i>有 %d 条路由规则指向它。</i>", len(refs))
+	}
+	// Escaping can grow JSON several times over; keep the screen to one
+	// message so the buttons stay with it.
+	body := fmt.Sprintf("<b>出站 %d · %s</b>（%s）%s\n\n%s",
+		idx+1, bot.Escape(ob.Tag), bot.Escape(ob.Protocol), note, bot.Code(truncate(xraycfg.RawJSON(ob.Raw), 1500)))
 	return c.Replace(body, bot.Keyboard(
-		bot.InlineRow(bot.Button("删除", c.CallbackData("del", strconv.Itoa(idx)))),
-		bot.InlineRow(bot.Button("← 返回", c.CallbackData("menu"))),
+		bot.InlineRow(bot.Button("🗑 删除", c.CallbackData("del", strconv.Itoa(idx)))),
+		bot.InlineRow(bot.Button("← 返回出站", c.CallbackData("menu"))),
 	))
 }
 
@@ -223,7 +237,7 @@ func (m *Module) confirmDelete(c *bot.Context, idx int) error {
 		return err
 	}
 	if idx < 0 || idx >= len(obs) {
-		return fmt.Errorf("出站 %d 不存在", idx+1)
+		return c.Expired()
 	}
 	warn := ""
 	if idx == 0 {
@@ -233,9 +247,9 @@ func (m *Module) confirmDelete(c *bot.Context, idx int) error {
 		warn += fmt.Sprintf("\n\n⚠️ 有 <b>%d</b> 条路由规则指向它，删掉后这些规则会指向不存在的出站。", len(refs))
 	}
 	return c.Replace(
-		fmt.Sprintf("删除出站 <b>%s</b>？%s", bot.Escape(obs[idx].Tag), warn),
+		fmt.Sprintf("删除出站 <b>%s</b>？%s\n\n<i>删除先进暂存区，提交前都可以丢弃。</i>", bot.Escape(obs[idx].Tag), warn),
 		bot.Keyboard(
-			bot.InlineRow(bot.Button("确认删除", c.CallbackData("delgo", strconv.Itoa(idx)))),
+			bot.InlineRow(bot.Button("🗑 确认删除", c.CallbackData("delgo", strconv.Itoa(idx)))),
 			bot.InlineRow(bot.Button("取消", c.CallbackData("view", strconv.Itoa(idx)))),
 		))
 }
@@ -246,7 +260,7 @@ func (m *Module) deleteOutbound(c *bot.Context, idx int) error {
 		return err
 	}
 	if idx < 0 || idx >= len(obs) {
-		return fmt.Errorf("出站 %d 不存在", idx+1)
+		return c.Expired()
 	}
 	summary := fmt.Sprintf("删除出站 %s", obs[idx].Tag)
 	err = m.txn.EditAt(c.Revision, "outbound", summary, func(tpl map[string]any) error {
@@ -260,10 +274,10 @@ func (m *Module) deleteOutbound(c *bot.Context, idx int) error {
 	if err != nil {
 		return err
 	}
-	return c.Replace("✅ 已暂存："+bot.Escape(summary)+"\n\n<i>还未生效，到「⚙️ 配置」提交。</i>",
+	return c.Replace("✅ <b>已暂存</b>："+bot.Escape(summary)+"\n\n<i>提交后才生效。</i>",
 		bot.Keyboard(
-			bot.InlineRow(bot.Button("查看暂存区", "config:diff")),
-			bot.InlineRow(bot.Button("← 返回", c.CallbackData("menu"))),
+			bot.InlineRow(bot.Button("⚙️ 去提交", "config:diff")),
+			bot.InlineRow(bot.Button("← 返回出站", c.CallbackData("menu"))),
 		))
 }
 
